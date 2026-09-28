@@ -91,11 +91,11 @@ static bool gm_tx_hook(const CANPacket_t *msg) {
 
   bool tx = true;
 
-  // BRAKE: safety check
+  // BRAKE: the EBCM request is a signed acceleration in 0.01 m/s^2 counts, not a brake pressure
   if (msg->addr == 0x315U) {
-    uint32_t brake = GET_BYTES_BE(msg, 0, 2) & 0xFFFU;
-    brake = (0x1000U - brake) & 0xFFFU;
-    if (longitudinal_brake_checks((int)brake, *safety_setup.gm_long_limits)) {
+    const uint32_t raw = GET_BYTES_BE(msg, 0, 2) & 0xFFFU;
+    const int request = to_signed(raw, 12);
+    if (longitudinal_accel_checks(request, *safety_setup.gm_long_limits)) {
       tx = false;
     }
   }
@@ -111,7 +111,7 @@ static bool gm_tx_hook(const CANPacket_t *msg) {
     }
   }
 
-  // GAS/REGEN: safety check
+  // ACC POWERTRAIN: axle torque safety check
   if (msg->addr == 0x2CBU) {
     bool apply = GET_BIT(msg, 0U);
     // convert float CAN signal to an int for gas checks: 22534 / 0.125 = 180272
@@ -148,10 +148,14 @@ static safety_config gm_init(uint16_t param) {
   enum { GM_GAS_TO_CAN = 8 };  // 1 / 0.125
 
   static const LongitudinalLimits GM_ASCM_LONG_LIMITS = {
+    // Powertrain torque limits, converted from Nm to CAN counts.
     .max_gas = 1018 * GM_GAS_TO_CAN,
     .min_gas = -650 * GM_GAS_TO_CAN,
     .inactive_gas = -650 * GM_GAS_TO_CAN,
-    .max_brake = 400,
+    // Brake controller acceleration limits, 0.01 m/s^2 per count.
+    .min_accel = -400,  // Maximum requested deceleration.
+    .max_accel = 200,   // Positive requests only release braking already applied (creep/downhill hold).
+    .inactive_accel = 0,
   };
 
   static const CanMsg GM_ASCM_TX_MSGS[] = {
@@ -168,10 +172,14 @@ static safety_config gm_init(uint16_t param) {
   };
 
   static const LongitudinalLimits GM_CAM_LONG_LIMITS = {
+    // Powertrain torque limits, converted from Nm to CAN counts.
     .max_gas = 1346 * GM_GAS_TO_CAN,
     .min_gas = -540 * GM_GAS_TO_CAN,
     .inactive_gas = -500 * GM_GAS_TO_CAN,
-    .max_brake = 400,
+    // Brake controller acceleration limits, 0.01 m/s^2 per count.
+    .min_accel = -400,  // Maximum requested deceleration.
+    .max_accel = 200,   // Positive requests only release braking already applied (creep/downhill hold).
+    .inactive_accel = 0,
   };
 
 #ifdef ALLOW_DEBUG

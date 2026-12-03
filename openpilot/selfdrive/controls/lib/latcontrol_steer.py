@@ -71,7 +71,12 @@ YAW_CORRECTION_TAU = 1.0
 YAW_MIN_SPEED = 5.0
 YAW_CORRECTION_MAX = 0.5  # m/s^2, ~5x what the drives needed: bounds a biased or failing gyro
 RATE_FILTER_TAU = 0.2
-FRICTION_RATE_WIDTH = 3.0  # deg/s
+# The friction term is Fc * tanh(planned steering rate / this width), so the feedforward only applies all of Fc where the
+# plan turns the wheel fast. On route 0000010d (2026-11-26, hands off) the plan turned it at a median 0.5 deg/s on requests
+# under 0.3 m/s^2: a width of 3.0 applied 23% of Fc there and the car delivered about half of those requests. 1.5 applies
+# 39% there and 53% holding a bend (34% before); turn entries and exits, at 5.7 deg/s, had 87% and get 96%.
+# 3.0 until 2026-12-02
+FRICTION_RATE_WIDTH = 1.5  # deg/s
 TANH_SLEW_SHARE = 0.5  # of the EPS slew, for the centering and friction terms
 DRIVER_STEER_HOLD = 1.0  # s the driver counts as steering after steeringPressed drops (it drops below 1 Nm mid-turn)
 STEER_LIMITED_LAG = 0.03  # s carOutput can trail carControl: the Volt sends every other frame, card runs a frame behind
@@ -121,9 +126,11 @@ class ColumnModel:
 # absorbs the roll bias of how the device is mounted, and thc moves with the alignment. The aligning torque falls below
 # linear from ~1.5 m/s^2 (0.3 Nm short at 2-2.5, 1 Nm at 3-4), the same with the driver's torque doing the steering in
 # manual driving, so it is the tires, not the controller; a_s fits both. The EPS slew is from its firmware (at a 100 Hz
-# tick)
+# tick). Fc was 0.364 from that fit and is 0.45 since 2026-12-02, set with FRICTION_RATE_WIDTH 1.5 (see there) for the
+# small requests the car was short of. It is not the fitted value: where the plan turns the wheel fast the friction term
+# is now 24% above the fit
 STEER_MODELS = {
-  "CHEVROLET_VOLT": ColumnModel(k_la=1.10, a_s=3.0, k_roll=1.10, c=-0.644, Kc=0.605, wc=5.0, thc=-0.5, b=0.0, Fc=0.364,
+  "CHEVROLET_VOLT": ColumnModel(k_la=1.10, a_s=3.0, k_roll=1.10, c=-0.644, Kc=0.605, wc=5.0, thc=-0.5, b=0.0, Fc=0.45,
                                  steer_max_nm=4.0, eps_slew_bp=(16.68, 50.03), eps_slew_v=(8.0, 2.4)),
 }
 

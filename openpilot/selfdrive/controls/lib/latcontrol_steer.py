@@ -80,6 +80,36 @@ DRIVER_RESPONSE_TAU = 0.2  # s, driver torque -> wheel and lateral accel
 SLOPE_GAIN = 0.7  # power of the column slope ratio the feedback follows (0: off; 0.7 matches the drives; LateralTune slope_gain)
 SLOPE_SCALE_MIN = 0.1  # the least the feedback is scaled to in a curve
 
+# Stiction assist, on at STICK_PUSH (LateralTune stick_push=0 turns it off for an A/B drive): see
+# tools/volt_lateral/friction/README.md. The column's friction holds the wheel until the torque has moved well past its load:
+# reversing it takes 0.4-0.6 Nm of torque change and continuing 0.1 Nm. The feedback climbs through that band at the pace of
+# its own error, so small corrections wait. Once the wheel has been still for STICK_WAIT while the feedback asks for more than
+# STICK_ERROR, the assist pushes stick_push in the error's direction at the EPS slew: held until the wheel moves two steps
+# (then let go over STICK_RELEASE), or with stick_hz > 0 as pulses at that rate, each held for a share of its period that
+# grows with the error (PWM). On by default from 2026-11-28. On the road (routes 12c-142, 525 km, against 110-129 on the same
+# roads): where it fires, the wheel freed the right way within 1 s 77% of the time against 61%, 0.43 s sooner, and highway
+# tracking error fell 26%, almost all of it below 0.5 Hz. It costs a command 14% busier above 2 Hz and twice the pushes that
+# turn around within 1.5 s (23% against 12% of triggers); no measurable change in wheel motion above 2 Hz, no steering faults
+STICK_PUSH = 0.2  # Nm (0: off)
+STICK_HZ = 0.0  # pulses per second (0: one push, held until the wheel moves)
+STICK_WAIT = 0.25  # s still before a push
+STICK_ERROR = 0.05  # m/s^2 of lateral accel error (as the feedback sees it) a push needs
+STICK_MOVED = 2 * 0.0625  # deg the wheel moves before it counts as moving: two steps of the Volt's angle sensor
+STICK_RELEASE = 0.3  # s, the push lets go over this once the wheel moves or the error turns around
+STICK_PWM_ERROR_FULL = 0.2  # m/s^2 of error at which a pulse fills its period
+STICK_MIN_SPEED = 5.0  # m/s
+STICK_VERSION_BIT = 8  # set in torqueState.version while the stiction assist is on
+# Chatter lockout (LateralTune stick_lockout=0 turns it off for an A/B drive). On the road 24% of pushes were followed within
+# 1.5 s by one the other way, almost all of them on errors barely past STICK_ERROR (91% under 0.08 m/s^2): the wheel frees, the
+# car moves, the error crosses zero and the assist pushes back. For stick_lockout s after a push starts, a push the other way
+# needs more than STICK_LOCKOUT_ERROR; a reversal the plan really asks for still gets one, and the feedback carries the rest.
+# Replayed over the trip, 1.5 s leaves 3% turnarounds instead of 24%. In simulation it takes 9% off the wheel's motion above
+# 2 Hz with the plan tracked as before, and lets the car wander up to 15% more under a fast stand-in lane-centering loop. On
+# by default from 2026-12-01, ahead of an A/B on the road
+STICK_LOCKOUT = 1.5  # s (0: off)
+STICK_LOCKOUT_ERROR = 0.10  # m/s^2
+STICK_LOCKOUT_VERSION_BIT = 16  # set in torqueState.version while the lockout and the push are both on
+
 # Live tuning on a tuning drive (the LateralTune param, set with tools/lateral_tune.py): these knobs, held to these
 # ranges, blend in over TUNE_RAMP from the values in use, so a change never steps the torque. k_la sets k_roll with it
 # (road roll loads the tires like lateral accel). The EPS limits, the torque ceiling and the panda's checks stay as they are
@@ -95,6 +125,9 @@ TUNE_LIMITS = {
   'friction_rate_width': (1.0, 10.0),
   'tanh_slew_share': (0.2, 1.0),
   'slope_gain': (0.0, 1.0),  # see SLOPE_GAIN
+  'stick_push': (0.0, 0.4),  # see STICK_PUSH
+  'stick_hz': (0.0, 4.0),  # see STICK_HZ
+  'stick_lockout': (0.0, 3.0),  # see STICK_LOCKOUT
 }
 TUNED_VERSION_BIT = 4  # set in torqueState.version while LateralTune differs from the shipped values
 
@@ -131,7 +164,53 @@ STEER_MODELS = {
 def shipped_tune(model):
   """the TUNE_LIMITS knobs as shipped, for a car's column model"""
   return {'kp_scale': 1.0, 'ki': KI, 'k_la': model.k_la, 'c': model.c, 'Kc': model.Kc, 'thc': model.thc, 'Fc': model.Fc,
-          'friction_rate_width': FRICTION_RATE_WIDTH, 'tanh_slew_share': TANH_SLEW_SHARE, 'slope_gain': SLOPE_GAIN}
+          'friction_rate_width': FRICTION_RATE_WIDTH, 'tanh_slew_share': TANH_SLEW_SHARE, 'slope_gain': SLOPE_GAIN,
+          'stick_push': STICK_PUSH, 'stick_hz': STICK_HZ, 'stick_lockout': STICK_LOCKOUT}
+
+
+class StictionAssist:
+  """the torque [Nm, left positive] that pushes a stuck wheel the way the feedback asks (see STICK_PUSH)"""
+  def __init__(self, dt):
+    self.dt = dt
+    self.reset()
+
+  def reset(self):
+    self.anchor, self.still, self.dir, self.phase, self.out = None, 0., 0., 0., 0.
+    self.last_dir, self.since_push = 0., math.inf
+
+  def locked_out(self, error, lockout):
+    """a push against the last one, too soon and on too little error (see STICK_LOCKOUT)"""
+    return self.last_dir * error < 0. and self.since_push < lockout and abs(error) <= STICK_LOCKOUT_ERROR
+
+  def update(self, enabled, push, hz, error, angle, slew, lockout=0.):
+    """enabled: engaged and nobody steering. error: the feedback's lateral accel error, left positive. slew: the EPS's [Nm/s].
+    lockout: STICK_LOCKOUT's window [s]"""
+    self.since_push += self.dt
+    if self.anchor is None or abs(angle - self.anchor) >= STICK_MOVED - 1e-6:
+      self.anchor, self.still, self.dir = angle, 0., 0.
+    else:
+      self.still += self.dt
+    if not enabled or push <= 0.:
+      self.dir = 0.
+    elif self.dir == 0. and self.still >= STICK_WAIT and abs(error) > STICK_ERROR and not self.locked_out(error, lockout):
+      self.dir, self.phase = math.copysign(1., error), 0.
+      self.last_dir, self.since_push = self.dir, 0.
+    elif self.dir * error < 0.:
+      self.dir = 0.  # the error turned around before the wheel moved
+
+    goal, pulsing = self.dir * push, self.dir != 0. and hz > 0.
+    if pulsing:
+      ramp = push / slew
+      period = max(1. / hz, 2 * ramp)
+      if self.phase % period >= ramp + min(abs(error) / STICK_PWM_ERROR_FULL, 1.) * (period - 2 * ramp):
+        goal = 0.
+      self.phase += self.dt
+    if goal != 0. or pulsing:
+      step = slew * self.dt
+    else:
+      step = max(abs(self.out), 1e-3) * self.dt / STICK_RELEASE
+    self.out += float(np.clip(goal - self.out, -step, step))
+    return self.out
 
 
 class LatControlSteer(LatControl):
@@ -158,6 +237,8 @@ class LatControlSteer(LatControl):
     self.kp_scale, self.ki = 1.0, KI
     self.friction_rate_width, self.tanh_slew_share = FRICTION_RATE_WIDTH, TANH_SLEW_SHARE
     self.slope_gain = SLOPE_GAIN
+    self.stick_push, self.stick_hz, self.stick_lockout = STICK_PUSH, STICK_HZ, STICK_LOCKOUT
+    self.stiction = StictionAssist(dt)
     self.tune_shipped = shipped_tune(self.base_model)
     self.tune_from = self.tune_to = self.tune_shipped
     self.tune_frames = self.tune_ramp_frames = max(round(TUNE_RAMP / dt), 1)  # into the blend, and its length
@@ -166,6 +247,7 @@ class LatControlSteer(LatControl):
     super().reset()
     self.pid.reset()
     self.angle_desired_hist.clear()
+    self.stiction.reset()
 
   def update_yaw_rate(self, yaw_rate):
     """yaw rate [rad/s], left positive, or None while the sensor is invalid (the correction then holds)"""
@@ -178,7 +260,8 @@ class LatControlSteer(LatControl):
     """the TUNE_LIMITS knobs as in use now, mid-blend included"""
     m = self.model
     return {'kp_scale': self.kp_scale, 'ki': self.ki, 'k_la': m.k_la, 'c': m.c, 'Kc': m.Kc, 'thc': m.thc, 'Fc': m.Fc,
-            'friction_rate_width': self.friction_rate_width, 'tanh_slew_share': self.tanh_slew_share, 'slope_gain': self.slope_gain}
+            'friction_rate_width': self.friction_rate_width, 'tanh_slew_share': self.tanh_slew_share, 'slope_gain': self.slope_gain,
+            'stick_push': self.stick_push, 'stick_hz': self.stick_hz, 'stick_lockout': self.stick_lockout}
 
   @property
   def tuned(self):
@@ -204,6 +287,7 @@ class LatControlSteer(LatControl):
     self.pid._k_i = ([0.], [self.ki])
     self.friction_rate_width, self.tanh_slew_share = values['friction_rate_width'], values['tanh_slew_share']
     self.slope_gain = values['slope_gain']
+    self.stick_push, self.stick_hz, self.stick_lockout = values['stick_push'], values['stick_hz'], values['stick_lockout']
 
   def steer_limited_threshold(self, v):
     """how far carOutput's torque may be from this frame's command before the car limited it: what the command can move,
@@ -281,6 +365,10 @@ class LatControlSteer(LatControl):
     if not self.driver_model and driver_steering and error * self.driver_steer_dir < 0.:
       error *= KP_INTERP[-1] / float(np.interp(v, INTERP_SPEEDS, KP_INTERP))
     error *= self.slope_scale(VM, v, CS.steeringAngleDeg, measured_lateral_accel)
+    # a stuck wheel gets a push the way the feedback asks (LateralTune stick_push=0 turns it off), in the feedforward so the
+    # PID's anti-windup counts it
+    ff += self.stiction.update(active and not driver_steering and v >= STICK_MIN_SPEED, self.stick_push, self.stick_hz, error,
+                               CS.steeringAngleDeg, float(np.interp(v, m.eps_slew_bp, m.eps_slew_v)), self.stick_lockout)
 
     if not active:
       output_torque = 0.0
@@ -294,7 +382,9 @@ class LatControlSteer(LatControl):
 
       pid_log.active = True
       # which way the driver was handled, and whether LateralTune was on, for A/B drives
-      pid_log.version = (2 if self.driver_model else 0) | (TUNED_VERSION_BIT if self.tuned else 0)
+      pid_log.version = (2 if self.driver_model else 0) | (TUNED_VERSION_BIT if self.tuned else 0) | \
+                        (STICK_VERSION_BIT if self.stick_push > 0. else 0) | \
+                        (STICK_LOCKOUT_VERSION_BIT if self.stick_lockout > 0. and self.stick_push > 0. else 0)
       pid_log.p = float(self.pid.p)
       pid_log.i = float(self.pid.i)
       pid_log.d = float(self.pid.d)

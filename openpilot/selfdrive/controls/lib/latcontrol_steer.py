@@ -3,6 +3,7 @@ import numpy as np
 from collections import deque
 from dataclasses import dataclass, replace
 
+from opendbc.car.structs import car
 from openpilot.cereal import log
 from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY
 from openpilot.common.filter_simple import FirstOrderFilter
@@ -70,6 +71,7 @@ YAW_LAG = 0.12          # s, steering angle -> deviceMotion yaw (tire relaxation
 YAW_CORRECTION_TAU = 1.0
 YAW_MIN_SPEED = 5.0
 YAW_CORRECTION_MAX = 0.5  # m/s^2, ~5x what the drives needed: bounds a biased or failing gyro
+ROAD_ROLL_TAU = 0.20  # s, about the lag of paramsd on the Volt logs
 RATE_FILTER_TAU = 0.2
 FRICTION_RATE_WIDTH = 3.0  # deg/s
 TANH_SLEW_SHARE = 0.5  # of the EPS slew, for the centering and friction terms
@@ -232,6 +234,8 @@ class LatControlSteer(LatControl):
     self.curvature_history = deque([0.] * int(YAW_LAG / dt + 1), maxlen=int(YAW_LAG / dt + 1))
     self.yaw_correction = FirstOrderFilter(0.0, YAW_CORRECTION_TAU, dt)
     self.yaw_rate = None
+    self.road_roll: float | None = None
+    self.roll_timestamp = 0
     self.driver_steer_time = DRIVER_STEER_HOLD  # since the driver last pressed the wheel
     self.driver_steer_dir = 0.
     self.kp_scale, self.ki = 1.0, KI
@@ -252,6 +256,27 @@ class LatControlSteer(LatControl):
   def update_yaw_rate(self, yaw_rate):
     """yaw rate [rad/s], left positive, or None while the sensor is invalid (the correction then holds)"""
     self.yaw_rate = yaw_rate
+
+  def update_road_roll(self, motion, CS, initial_roll):
+    """Update the column model's roll from a fresh device-frame orientation, including in tight turns."""
+    orientation = motion.orientationNED
+    if not (motion.inputsOK and motion.sensorsOK and motion.posenetOK and orientation.valid):
+      return
+    std = math.radians(1.) if math.isnan(orientation.xStd) else orientation.xStd
+    if not (abs(orientation.x) < math.radians(10.) and 0. <= std < math.radians(1.5)):
+      return
+    if not (CS.vEgo > 1. and CS.gearShifter != car.CarState.GearShifter.reverse and motion.timestamp > self.roll_timestamp):
+      return
+
+    # Cap recovery after a gap at one deviceMotion interval.
+    dt = min((motion.timestamp - self.roll_timestamp) * 1e-9, DT_MDL)
+    self.roll_timestamp = motion.timestamp
+    if self.road_roll is None:
+      self.road_roll = initial_roll if math.isfinite(initial_roll) else 0.
+
+    gain = dt / (ROAD_ROLL_TAU + dt)
+    max_step = math.radians(20.) * dt
+    self.road_roll += float(np.clip(gain * (orientation.x - self.road_roll), -max_step, max_step))
 
   def update_torque_parameters(self, latAccelFactor, latAccelOffset, friction):
     pass
@@ -311,9 +336,9 @@ class LatControlSteer(LatControl):
     ratio = self.column_stiffness(VM, v, angle, lateral_accel) / self.column_stiffness(VM, v, self.model.thc, 0.)
     return max(min(ratio, 1.) ** self.slope_gain, SLOPE_SCALE_MIN)
 
-  def measured_curvature(self, CS, VM, params):
+  def measured_curvature(self, CS, VM, angle_offset_deg, roll):
     """left positive: angle-based curvature, corrected by the yaw rate"""
-    curvature = VM.calc_curvature(math.radians(CS.steeringAngleDeg - params.angleOffsetDeg), CS.vEgo, params.roll)
+    curvature = VM.calc_curvature(math.radians(CS.steeringAngleDeg - angle_offset_deg), CS.vEgo, roll)
     self.curvature_history.append(curvature)
     if self.yaw_rate is not None and CS.vEgo > YAW_MIN_SPEED:
       self.yaw_correction.update(self.yaw_rate / CS.vEgo - self.curvature_history[0])
@@ -328,20 +353,24 @@ class LatControlSteer(LatControl):
       self._apply_tune({k: a + w * (self.tune_to[k] - a) for k, a in self.tune_from.items()} if w < 1. else self.tune_to)
     m = self.model
     pid_log = log.ControlsState.LateralTorqueState.new_message()
+    roll = self.road_roll
+    if roll is None:
+      roll = params.roll if math.isfinite(params.roll) else 0.0
+    pid_log.steeringRoll = roll
     v = CS.vEgo
     desired_curvature_left = -desired_curvature
     desired_lateral_accel = desired_curvature_left * v ** 2
     self.lat_accel_request_buffer.append(desired_lateral_accel)
     delay_frames = int(np.clip(lat_delay / self.dt + 1, 1, len(self.lat_accel_request_buffer)))
     expected_lateral_accel = self.lat_accel_request_buffer[-delay_frames]
-    measured_lateral_accel = self.measured_curvature(CS, VM, params) * v ** 2
+    measured_lateral_accel = self.measured_curvature(CS, VM, params.angleOffsetDeg, roll) * v ** 2
     if self.driver_model:
       # the driver's torque past the column friction, as the wheel and the car follow it (left positive like ours)
       self.driver_torque.update(math.copysign(max(abs(CS.steeringTorque) - DRIVER_TORQUE_FRICTION, 0.), CS.steeringTorque))
       expected_lateral_accel += self.driver_torque.x / self.column_stiffness(VM, v, CS.steeringAngleDeg, measured_lateral_accel)
     error = expected_lateral_accel - measured_lateral_accel
 
-    angle_desired = math.degrees(VM.get_steer_from_curvature(desired_curvature_left, v, params.roll)) + params.angleOffsetDeg
+    angle_desired = math.degrees(VM.get_steer_from_curvature(desired_curvature_left, v, roll)) + params.angleOffsetDeg
     self.angle_desired_hist.append(angle_desired)
     h = self.angle_desired_hist
     rate = (h[-1] - h[0]) / ((len(h) - 1) * self.dt) if len(h) > 1 else 0.0
@@ -353,7 +382,7 @@ class LatControlSteer(LatControl):
       self.tanh_ff += float(np.clip(tanh_ff - self.tanh_ff, -max_step, max_step))
     else:
       self.tanh_ff = tanh_ff
-    ff = (m.k_la * m.a_s * math.tanh(desired_lateral_accel / m.a_s) + m.k_roll * ACCELERATION_DUE_TO_GRAVITY * params.roll + m.c +
+    ff = (m.k_la * m.a_s * math.tanh(desired_lateral_accel / m.a_s) + m.k_roll * ACCELERATION_DUE_TO_GRAVITY * roll + m.c +
           m.b * rate_desired + self.tanh_ff)
 
     # the direction the driver steers (their torque, left positive like ours), for DRIVER_STEER_HOLD after a press

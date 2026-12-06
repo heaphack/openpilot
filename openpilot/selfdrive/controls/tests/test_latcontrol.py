@@ -1,6 +1,7 @@
 import math
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import numpy as np
 
@@ -16,7 +17,9 @@ from opendbc.car.nissan.values import CAR as NISSAN
 from opendbc.car.gm.values import CAR as GM
 from opendbc.car.volkswagen.values import CAR as VOLKSWAGEN
 from opendbc.car.vehicle_model import VehicleModel
+from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY
 from openpilot.common.realtime import DT_CTRL
+from openpilot.selfdrive.locationd.helpers import PoseCalibrator
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle
@@ -61,6 +64,93 @@ class TestLatControl(OpenpilotTestCase):
     for _ in range(1000):
       _, _, lac_log = controller.update(True, CS, VM, params, False, 1, False, 0.2)
     assert lac_log.saturated
+
+  def test_steer_roll_through_controlsd(self):
+    interface = interfaces[GM.CHEVROLET_VOLT]
+    cp = interface.get_non_essential_params(GM.CHEVROLET_VOLT)
+    controller = LatControlSteer(cp.as_reader(), interface(cp), DT_CTRL)
+    vm = VehicleModel(cp)
+    cs = car.CarState(vEgo=4., gearShifter='drive', steeringAngleDeg=60.)
+    params = log.VehicleParameters(roll=math.radians(3.))
+    motion = log.DeviceMotion(inputsOK=True, sensorsOK=True, posenetOK=True, timestamp=50_000_000)
+    motion.orientationNED.valid = True
+    motion.orientationNED.x, motion.orientationNED.xStd = math.radians(-3.), math.radians(0.5)
+
+    sm = MagicMock()
+    sm.__getitem__.side_effect = {'deviceMotion': motion, 'carState': cs, 'vehicleParameters': params}.__getitem__
+    sm.updated = {'extrinsicsCalibration': False, 'deviceMotion': True}
+    sm.valid = {'deviceMotion': True}
+    sm.frame = 1
+    controls = SimpleNamespace(LaC=controller, sm=sm, pose_calibrator=PoseCalibrator(), calibrated_pose=None)
+
+    def steady_output():
+      controller.reset()
+      inactive = controller.update(False, cs, vm, params, False, 0., False, 0.2)[2]
+      active = controller.update(True, cs, vm, params, False, 0., False, 0.2)[2]
+      assert inactive.steeringRoll == active.steeringRoll
+      return active
+
+    sm.all_checks.return_value = False
+    Controls.update(controls)
+    sm.all_checks.assert_called_once_with(['deviceMotion', 'carState'])
+    sm.updated['deviceMotion'] = False
+    sm.all_checks.return_value = True
+    Controls.update(controls)
+    assert controller.road_roll is None
+    assert steady_output().steeringRoll == params.roll
+
+    sm.updated['deviceMotion'] = True
+    Controls.update(controls)
+    assert 0.0 < params.roll - controller.road_roll <= math.radians(1.)
+    for _ in range(100):
+      motion.timestamp += 50_000_000
+      Controls.update(controls)
+    state = steady_output()
+    assert abs(state.steeringRoll - motion.orientationNED.x) < math.radians(0.01)
+    # Straight plan, steady wheel, below the yaw-correction and stiction speeds.
+    m = controller.model
+    roll = state.steeringRoll
+    angle = math.degrees(vm.get_steer_from_curvature(0., cs.vEgo, roll))
+    ff = m.c + m.k_roll * ACCELERATION_DUE_TO_GRAVITY * roll + m.Kc * math.tanh((angle - m.thc) / m.wc)
+    curvature = vm.calc_curvature(math.radians(cs.steeringAngleDeg), cs.vEgo, roll)
+    self.assertAlmostEqual(state.f, ff / m.steer_max_nm, places=6)
+    self.assertAlmostEqual(state.actualLateralAccel, -curvature * cs.vEgo**2, places=6)
+
+  def test_steer_roll_holds_and_recovers(self):
+    interface = interfaces[GM.CHEVROLET_VOLT]
+    cp = interface.get_non_essential_params(GM.CHEVROLET_VOLT)
+    controller = LatControlSteer(cp.as_reader(), interface(cp), DT_CTRL)
+    cs = car.CarState(vEgo=12., gearShifter='drive')
+    motion = log.DeviceMotion(inputsOK=True, sensorsOK=True, posenetOK=True, timestamp=50_000_000)
+    motion.orientationNED.valid = True
+    motion.orientationNED.x, motion.orientationNED.xStd = 0., math.nan
+    controller.update_road_roll(motion, cs, math.nan)
+    assert controller.road_roll == 0.
+
+    motion.orientationNED.x = math.radians(4.)
+    controller.update_road_roll(motion, cs, 0.)  # duplicate sample
+    motion.timestamp -= 1
+    controller.update_road_roll(motion, cs, 0.)  # out of order
+    assert controller.road_roll == 0.
+    motion.timestamp += 5_000_000_000
+    for obj, name, invalid in [(motion, 'inputsOK', False), (motion, 'sensorsOK', False), (motion, 'posenetOK', False),
+                               (motion.orientationNED, 'valid', False), (motion.orientationNED, 'x', math.radians(11.)),
+                               (motion.orientationNED, 'xStd', math.radians(2.)), (cs, 'vEgo', 1.), (cs, 'gearShifter', 'reverse')]:
+      with self.subTest(field=name):
+        saved = getattr(obj, name)
+        setattr(obj, name, invalid)
+        controller.update_road_roll(motion, cs, 0.)
+        assert controller.road_roll == 0.
+        setattr(obj, name, saved)
+    controller.update_road_roll(motion, cs, 0.)
+    assert 0. < controller.road_roll <= math.radians(1.)
+
+    # A 0.5° observation step at 20 Hz advances the 0.2 s filter by 0.1°.
+    initial = controller.road_roll
+    motion.orientationNED.x = initial + math.radians(0.5)
+    motion.timestamp += 50_000_000
+    controller.update_road_roll(motion, cs, 0.)
+    self.assertAlmostEqual(controller.road_roll - initial, math.radians(0.1))
 
   def test_steer_yaw_correction_without_gyro(self):
     CarInterface = interfaces[GM.CHEVROLET_VOLT]

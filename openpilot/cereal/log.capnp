@@ -927,6 +927,7 @@ struct ControlsState @0x97ff69c53601abf1 {
     desiredLateralAccel @10 :Float32;
     desiredLateralJerk @11 :Float32;
     version @12 :Int32;
+    steeringRoll @13 :Float32;  # [rad] roll used by LatControlSteer on this frame
    }
 
   struct LateralAngleState {

@@ -93,6 +93,9 @@ class Controls:
       # yaw correction holds rather than chasing the last reading
       gyro_ok = self.sm.valid['deviceMotion'] and self.calibrated_pose is not None
       self.LaC.update_yaw_rate(-self.calibrated_pose.angular_velocity.yaw if gyro_ok else None)
+      if self.sm.updated['deviceMotion'] and self.sm.all_checks(['deviceMotion', 'carState']):
+        # The Volt column model has its own roll. Curvature limiting still uses vehicleParameters.roll.
+        self.LaC.update_road_roll(self.sm['deviceMotion'], self.sm['carState'], self.sm['vehicleParameters'].roll)
       if self.sm.frame % round(1. / DT_CTRL) == 0:
         self.update_lateral_tune()
 

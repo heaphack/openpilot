@@ -83,7 +83,7 @@ class TestLatControl(OpenpilotTestCase):
     sm.updated = {'extrinsicsCalibration': False, 'deviceMotion': True}
     sm.valid = {'deviceMotion': True}
     sm.frame = 1
-    controls = SimpleNamespace(LaC=controller, sm=sm, pose_calibrator=PoseCalibrator(), calibrated_pose=None)
+    controls = SimpleNamespace(LaC=controller, sm=sm, pose_calibrator=PoseCalibrator(), calibrated_pose=None, roll_offset=0.)
 
     def steady_output():
       controller.reset()
@@ -203,6 +203,37 @@ class TestLatControl(OpenpilotTestCase):
           controller.update_road_roll(motion, cs, 0.)
         self.assertAlmostEqual(controller.road_roll, camber, places=7)  # orientationNED.x is a float32
     self.assertAlmostEqual(math.degrees((math.radians(7.) + LEAN_PER_ACCEL * 3.) / sag), 7.73, places=2)
+
+  def test_steer_roll_takes_out_mount_offset(self):
+    # RollMountOffsetDeg (the device's mount and the body's fixed lean) comes out of the device roll before the lean
+    # model and the range check. controlsd passes the value it read at start.
+    interface = interfaces[GM.CHEVROLET_VOLT]
+    cp = interface.get_non_essential_params(GM.CHEVROLET_VOLT)
+    cs = car.CarState(vEgo=12., gearShifter='drive')
+    sag = 1 + LEAN_PER_ACCEL * ACCELERATION_DUE_TO_GRAVITY
+    offset = math.radians(1.02)
+    for roll_deg, roll_offset, camber in (
+      (3., 0., math.radians(3.) / sag),
+      (3., offset, (math.radians(3.) - offset) / sag),
+      (-3., offset, (math.radians(-3.) - offset) / sag),
+      (10.5, offset, (math.radians(10.5) - offset) / sag),  # within ROAD_ROLL_MAX once the offset is out
+    ):
+      with self.subTest(roll_deg=roll_deg, roll_offset=roll_offset):
+        controller = LatControlSteer(cp.as_reader(), interface(cp), DT_CTRL)
+        motion = log.DeviceMotion(inputsOK=True, sensorsOK=True, posenetOK=True, timestamp=0)
+        motion.orientationNED.valid = motion.angularVelocityDevice.valid = True
+        motion.orientationNED.x = math.radians(roll_deg)
+        sm = MagicMock()
+        sm.__getitem__.side_effect = {'deviceMotion': motion, 'carState': cs, 'vehicleParameters': log.VehicleParameters()}.__getitem__
+        sm.updated = {'extrinsicsCalibration': False, 'deviceMotion': True}
+        sm.valid = {'deviceMotion': True}
+        sm.frame = 1
+        sm.all_checks.return_value = True
+        controls = SimpleNamespace(LaC=controller, sm=sm, pose_calibrator=PoseCalibrator(), calibrated_pose=None, roll_offset=roll_offset)
+        for _ in range(100):
+          motion.timestamp += 50_000_000
+          Controls.update(controls)
+        self.assertAlmostEqual(controller.road_roll, camber, places=7)
 
   def test_steer_camber_loads_tires_like_a_turn(self):
     # Gravity along a bank loads the tires as a turn does, through the same saturation: a straight run on a bank gets the

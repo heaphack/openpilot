@@ -21,7 +21,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.latcontrol_steer import LatControlSteer, STEER_MODELS
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
-from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
+from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose, mount_roll_offset
 
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
@@ -67,6 +67,7 @@ class Controls:
     elif self.CP.lateralTuning.which() == 'torque':
       self.LaC = LatControlTorque(self.CP, self.CI, DT_CTRL)
     self.lateral_tune = None  # LateralTune as LatControlSteer last got it
+    self.roll_offset = mount_roll_offset(self.params)  # RollMountOffsetDeg [rad], as paramsd and torqued read it at start
 
   def update_lateral_tune(self):
     """LateralTune: live overrides of LatControlSteer's knobs on a tuning drive (tools/lateral_tune.py). Each change is
@@ -95,7 +96,7 @@ class Controls:
       self.LaC.update_yaw_rate(-self.calibrated_pose.angular_velocity.yaw if gyro_ok else None)
       if self.sm.updated['deviceMotion'] and self.sm.all_checks(['deviceMotion', 'carState']):
         # The Volt column model has its own roll. Curvature limiting still uses vehicleParameters.roll.
-        self.LaC.update_road_roll(self.sm['deviceMotion'], self.sm['carState'], self.sm['vehicleParameters'].roll)
+        self.LaC.update_road_roll(self.sm['deviceMotion'], self.sm['carState'], self.sm['vehicleParameters'].roll, self.roll_offset)
       if self.sm.frame % round(1. / DT_CTRL) == 0:
         self.update_lateral_tune()
 

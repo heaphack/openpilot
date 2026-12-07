@@ -82,7 +82,8 @@ ROAD_ROLL_MAX = math.radians(10.)
 #   roll = camber + LEAN_PER_ACCEL * (turning accel + g * camber),  turning accel = speed * yaw rate (left positive),
 # so camber = (roll - LEAN_PER_ACCEL * turning accel) / (1 + LEAN_PER_ACCEL * g). Measured on route 0000011b's cloverleaf
 # ramp, a 26 mph pass against one that nearly stopped at the same place: 0.43 deg per m/s^2. The device's mount offset
-# stays in (c absorbs it). Set here for the Volt while it is tested; upstream it belongs with the vehicle's parameters
+# and the body's fixed lean come out first when RollMountOffsetDeg is set (the roll calibration); c was fit with them in.
+# Set here for the Volt while it is tested; upstream it belongs with the vehicle's parameters
 LEAN_PER_ACCEL = 0.00756  # rad of body roll per m/s^2 the tires push with
 RATE_FILTER_TAU = 0.2
 FRICTION_RATE_WIDTH = 3.0  # deg/s
@@ -271,14 +272,16 @@ class LatControlSteer(LatControl):
     """yaw rate [rad/s], left positive, or None while the sensor is invalid (the correction then holds)"""
     self.yaw_rate = yaw_rate
 
-  def update_road_roll(self, motion, CS, initial_roll):
+  def update_road_roll(self, motion, CS, initial_roll, roll_offset=0.):
     """Update the column model's road camber from a fresh device-frame orientation and the yaw rate from the same
-    sample (update_yaw_rate first), including in tight turns. See LEAN_PER_ACCEL."""
+    sample (update_yaw_rate first), including in tight turns. See LEAN_PER_ACCEL. roll_offset [rad] is the device roll
+    that isn't the road's or the lean's (RollMountOffsetDeg)"""
     orientation = motion.orientationNED
     if not (motion.inputsOK and motion.sensorsOK and motion.posenetOK and orientation.valid):
       return
+    roll = orientation.x - roll_offset
     std = math.radians(1.) if math.isnan(orientation.xStd) else orientation.xStd
-    if not (abs(orientation.x) < ROAD_ROLL_MAX and 0. <= std < math.radians(1.5)):
+    if not (abs(roll) < ROAD_ROLL_MAX and 0. <= std < math.radians(1.5)):
       return
     if not (math.isfinite(CS.vEgo) and CS.vEgo > 1. and CS.gearShifter != car.CarState.GearShifter.reverse and
             motion.timestamp > self.roll_timestamp):
@@ -295,7 +298,7 @@ class LatControlSteer(LatControl):
 
     # Roll is right side down and the turn left positive: a left turn leans the body right, raising the roll.
     turning_accel = CS.vEgo * self.yaw_rate
-    camber = (orientation.x - LEAN_PER_ACCEL * turning_accel) / (1. + LEAN_PER_ACCEL * ACCELERATION_DUE_TO_GRAVITY)
+    camber = (roll - LEAN_PER_ACCEL * turning_accel) / (1. + LEAN_PER_ACCEL * ACCELERATION_DUE_TO_GRAVITY)
     camber = float(np.clip(camber, -ROAD_ROLL_MAX, ROAD_ROLL_MAX))
 
     gain = dt / (ROAD_ROLL_TAU + dt)

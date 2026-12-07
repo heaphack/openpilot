@@ -1,10 +1,28 @@
+import math
 import numpy as np
 from collections.abc import Sequence
 from typing import Any
 from functools import cache
 
 from openpilot.cereal import log
+from openpilot.common.swaglog import cloudlog
 from openpilot.common.transformations.orientation import rot_from_euler, euler_from_rot
+
+MOUNT_ROLL_OFFSET_MAX_DEG = 5.0
+
+
+def mount_roll_offset(params) -> float:
+  """RollMountOffsetDeg in radians: the part of deviceMotion's roll that isn't road roll (device mount and fixed body
+  lean), measured by the roll calibration. Road roll is the device roll minus this. 0 if unset, unreadable or over 5 deg"""
+  try:
+    offset_deg = float(params.get("RollMountOffsetDeg", return_default=True))
+  except Exception:
+    cloudlog.exception("RollMountOffsetDeg: unreadable, using 0")
+    return 0.0
+  if not (math.isfinite(offset_deg) and abs(offset_deg) <= MOUNT_ROLL_OFFSET_MAX_DEG):
+    cloudlog.error(f"RollMountOffsetDeg: {offset_deg} is out of range, using 0")
+    return 0.0
+  return math.radians(offset_deg)
 
 
 @cache

@@ -726,3 +726,56 @@ Build scripts, logs, source/artifact hashes, model hashes and the validation
 manifest are saved in `~/volt_logs/gold_volt_merge_2026-11-25/`.
 No device startup or road testing was performed. The new upstream requires
 AGNOS 20.6, so installation can include an OS update and model downloads.
+
+## Roll mount offset and calibration — 2026-12-06
+
+`RollMountOffsetDeg` (persistent float, default 0.0) holds the part of
+`deviceMotion.orientationNED` roll that is not the road's: how the device is
+mounted, plus any fixed lean of the body. Road roll is the device roll minus
+the offset. It is subtracted where device roll becomes road roll:
+
+- paramsd, before the road-roll observation, so `vehicleParameters.roll` and
+  everything that reads it (curvature, limiter, torque roll compensation,
+  excessive-actuation check, curve speed) use road roll
+- torqued, in the roll term of the learned lateral acceleration
+- `LatControlSteer.update_road_roll`, before the lean model and range check
+
+Each process reads it once at start; a value that is unreadable, not finite or
+over 5 degrees is logged and treated as 0. At 0 the output is unchanged, so
+other cars and their tests are unaffected. The Volt column model's `c` was fit
+with the offset still in the roll; with an offset of +1.02 degrees the
+feedforward moves about 0.19 Nm toward the right until `c` is refit or moved.
+
+Calibration is a page in the comma four device settings ("roll calibration"):
+
+1. Start resets calibration (`CalibrationParams`, `LiveParametersV2`,
+   `LiveTorqueParameters`, `LiveDelay` and the offset) and restarts openpilot.
+   The learners keep state in memory and save it about once a minute, so a
+   removed param only stays removed through a restart. The page stays open
+   through that restart.
+2. Park, wait 5 s, and capture 3 s of deviceMotion roll. Drive around and park
+   on the same spot facing the other way, reopen the page, and capture again.
+   Both captures must come from one onroad session (one locationd run). A
+   capture is rejected if the car moves, the readings drop out or are invalid,
+   or the roll spreads more than 0.1 degrees. Stopped, locationd's roll moves
+   about 0.01 degrees in 3 s; it swings about 2 degrees in its first seconds.
+3. Offset = (roll_a + roll_b) / 2; the spot's slope (roll_a − roll_b) / 2 is
+   shown as a check. Save writes the offset, clears `LiveParametersV2` and
+   `LiveTorqueParameters` (learned with no offset since step 1), and restarts
+   openpilot so the processes read it. `CalibrationParams` and `LiveDelay` keep
+   what they learned meanwhile; neither depends on roll.
+
+Reset Calibration clears the offset on both UIs. The comma 3X UI has no
+calibration page.
+
+The ARM64 parameter library was rebuilt with the new key using the November 25
+toolchain. Under QEMU, every key in the committed library keeps its type and
+default, `RollMountOffsetDeg` is added as FLOAT with default `0.0`, it survives
+the manager-start, onroad, offroad and ignition clears, and `remove` clears it.
+Library SHA-256 `58613a12a8e7520a1f64ecd8e8b49f8d13f9f18120c5e4f9808b533f0457c7ee`.
+
+Validation on the host: the new offset, calibration and controller tests with
+the controller, ASCM engagement/event, paramsd and torqued suites, **67 passed,
+54 subtests passed**; ruff clean. The comma four page was rendered in every
+state with the headless raylib backend. Not run on the device or driven. Build,
+logs and renders are in `~/volt_logs/roll_mount_offset_2026-12-06/`.

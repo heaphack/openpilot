@@ -25,7 +25,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle
 from openpilot.selfdrive.controls.lib.latcontrol_curvature import LatControlCurvature
 from openpilot.selfdrive.controls.lib.latcontrol_torque import KP_INTERP
-from openpilot.selfdrive.controls.lib.latcontrol_steer import FEEDBACK_NM_PER_ACCEL, KP_SCALE
+from openpilot.selfdrive.controls.lib.latcontrol_steer import FEEDBACK_NM_PER_ACCEL, KP_SCALE, LEAN_PER_ACCEL, ROAD_ROLL_MAX
 from openpilot.selfdrive.controls.lib.latcontrol_steer import DRIVER_STEER_HOLD, DRIVER_TORQUE_FRICTION, FRICTION_RATE_WIDTH, LatControlSteer, \
   SLOPE_GAIN, SLOPE_SCALE_MIN, STEER_LIMITED_LAG, TANH_SLEW_SHARE, TUNE_RAMP, TUNED_VERSION_BIT, YAW_CORRECTION_MAX, shipped_tune, \
   STICK_LOCKOUT, STICK_LOCKOUT_ERROR, STICK_LOCKOUT_VERSION_BIT, STICK_MOVED, STICK_PUSH, STICK_VERSION_BIT, STICK_WAIT, StictionAssist
@@ -75,6 +75,8 @@ class TestLatControl(OpenpilotTestCase):
     motion = log.DeviceMotion(inputsOK=True, sensorsOK=True, posenetOK=True, timestamp=50_000_000)
     motion.orientationNED.valid = True
     motion.orientationNED.x, motion.orientationNED.xStd = math.radians(-3.), math.radians(0.5)
+    motion.angularVelocityDevice.valid = True
+    motion.angularVelocityDevice.z = 0.5  # turning right (device frame, right positive)
 
     sm = MagicMock()
     sm.__getitem__.side_effect = {'deviceMotion': motion, 'carState': cs, 'vehicleParameters': params}.__getitem__
@@ -106,12 +108,30 @@ class TestLatControl(OpenpilotTestCase):
       motion.timestamp += 50_000_000
       Controls.update(controls)
     state = steady_output()
-    assert abs(state.steeringRoll - motion.orientationNED.x) < math.radians(0.01)
+    # 2 m/s^2 to the right leans the body left, lowering the roll: the camber is the roll with that lean taken out
+    turning_accel = cs.vEgo * -motion.angularVelocityDevice.z
+    camber = (motion.orientationNED.x - LEAN_PER_ACCEL * turning_accel) / (1 + LEAN_PER_ACCEL * ACCELERATION_DUE_TO_GRAVITY)
+    self.assertAlmostEqual(state.steeringRoll, camber, places=6)
+
+    # The yaw rate is the same sample's: a new one moves the camber on that sample's update.
+    road_roll = controller.road_roll
+    motion.angularVelocityDevice.z = -0.5
+    motion.timestamp += 50_000_000
+    Controls.update(controls)
+    target = (motion.orientationNED.x - LEAN_PER_ACCEL * cs.vEgo * 0.5) / (1 + LEAN_PER_ACCEL * ACCELERATION_DUE_TO_GRAVITY)
+    self.assertAlmostEqual(controller.road_roll - road_roll, 0.2 * (target - road_roll))
+    motion.angularVelocityDevice.z = 0.5
+    for _ in range(100):
+      motion.timestamp += 50_000_000
+      Controls.update(controls)
+    state = steady_output()
+
     # Straight plan, steady wheel, below the yaw-correction and stiction speeds.
     m = controller.model
     roll = state.steeringRoll
     angle = math.degrees(vm.get_steer_from_curvature(0., cs.vEgo, roll))
-    ff = m.c + m.k_roll * ACCELERATION_DUE_TO_GRAVITY * roll + m.Kc * math.tanh((angle - m.thc) / m.wc)
+    ff = (m.c + m.k_la * m.a_s * math.tanh(ACCELERATION_DUE_TO_GRAVITY * math.sin(roll) / m.a_s) +
+          m.Kc * math.tanh((angle - m.thc) / m.wc))
     curvature = vm.calc_curvature(math.radians(cs.steeringAngleDeg), cs.vEgo, roll)
     self.assertAlmostEqual(state.f, ff / m.steer_max_nm, places=6)
     self.assertAlmostEqual(state.actualLateralAccel, -curvature * cs.vEgo**2, places=6)
@@ -124,6 +144,8 @@ class TestLatControl(OpenpilotTestCase):
     motion = log.DeviceMotion(inputsOK=True, sensorsOK=True, posenetOK=True, timestamp=50_000_000)
     motion.orientationNED.valid = True
     motion.orientationNED.x, motion.orientationNED.xStd = 0., math.nan
+    motion.angularVelocityDevice.valid = True
+    controller.update_yaw_rate(0.)
     controller.update_road_roll(motion, cs, math.nan)
     assert controller.road_roll == 0.
 
@@ -135,7 +157,9 @@ class TestLatControl(OpenpilotTestCase):
     motion.timestamp += 5_000_000_000
     for obj, name, invalid in [(motion, 'inputsOK', False), (motion, 'sensorsOK', False), (motion, 'posenetOK', False),
                                (motion.orientationNED, 'valid', False), (motion.orientationNED, 'x', math.radians(11.)),
-                               (motion.orientationNED, 'xStd', math.radians(2.)), (cs, 'vEgo', 1.), (cs, 'gearShifter', 'reverse')]:
+                               (motion.orientationNED, 'xStd', math.radians(2.)), (cs, 'vEgo', 1.), (cs, 'vEgo', math.inf),
+                               (cs, 'vEgo', math.nan), (cs, 'gearShifter', 'reverse'), (motion.angularVelocityDevice, 'valid', False),
+                               (controller, 'yaw_rate', None), (controller, 'yaw_rate', math.nan)]:
       with self.subTest(field=name):
         saved = getattr(obj, name)
         setattr(obj, name, invalid)
@@ -145,12 +169,66 @@ class TestLatControl(OpenpilotTestCase):
     controller.update_road_roll(motion, cs, 0.)
     assert 0. < controller.road_roll <= math.radians(1.)
 
-    # A 0.5° observation step at 20 Hz advances the 0.2 s filter by 0.1°.
+    # A 0.5° step in the camber at 20 Hz advances the 0.2 s filter by 0.1°. Driving straight, the device reads the camber
+    # larger by the body's lean downhill.
     initial = controller.road_roll
-    motion.orientationNED.x = initial + math.radians(0.5)
+    motion.orientationNED.x = (initial + math.radians(0.5)) * (1 + LEAN_PER_ACCEL * ACCELERATION_DUE_TO_GRAVITY)
     motion.timestamp += 50_000_000
     controller.update_road_roll(motion, cs, 0.)
     self.assertAlmostEqual(controller.road_roll - initial, math.radians(0.1))
+
+  def test_steer_road_camber_from_device_roll(self):
+    # The body leans away from what the tires push with: outward in a turn and downhill on a bank. A 12 m/s turn at
+    # 0.25 rad/s is 3 m/s^2; 0.43 deg per m/s^2 of it is lean.
+    interface = interfaces[GM.CHEVROLET_VOLT]
+    cp = interface.get_non_essential_params(GM.CHEVROLET_VOLT)
+    cs = car.CarState(vEgo=12., gearShifter='drive')
+    sag = 1 + LEAN_PER_ACCEL * ACCELERATION_DUE_TO_GRAVITY
+    for yaw_left, roll_deg, camber in (
+      (0., 0., 0.),
+      (0., 5. * sag, math.radians(5.)),  # straight on a 5° bank: the body sags downhill
+      (-0.25, 7., (math.radians(7.) + LEAN_PER_ACCEL * 3.) / sag),  # right turn banked right side down (the cloverleaf)
+      (0.25, 7., (math.radians(7.) - LEAN_PER_ACCEL * 3.) / sag),  # left turn on the same slope: off camber
+      (-0.25, 9.8, ROAD_ROLL_MAX),  # the lean taken out puts it past the limit
+      (0.25, -9.8, -ROAD_ROLL_MAX),
+    ):
+      with self.subTest(yaw_left=yaw_left, roll_deg=roll_deg):
+        controller = LatControlSteer(cp.as_reader(), interface(cp), DT_CTRL)
+        motion = log.DeviceMotion(inputsOK=True, sensorsOK=True, posenetOK=True, timestamp=0)
+        motion.orientationNED.valid = motion.angularVelocityDevice.valid = True
+        motion.orientationNED.x = math.radians(roll_deg)
+        controller.update_yaw_rate(yaw_left)
+        for _ in range(100):
+          motion.timestamp += 50_000_000
+          controller.update_road_roll(motion, cs, 0.)
+        self.assertAlmostEqual(controller.road_roll, camber, places=7)  # orientationNED.x is a float32
+    self.assertAlmostEqual(math.degrees((math.radians(7.) + LEAN_PER_ACCEL * 3.) / sag), 7.73, places=2)
+
+  def test_steer_camber_loads_tires_like_a_turn(self):
+    # Gravity along a bank loads the tires as a turn does, through the same saturation: a straight run on a bank gets the
+    # aligning torque of the matching turn on a level road, and a banked turn that of their total.
+    CarInterface = interfaces[GM.CHEVROLET_VOLT]
+    CP = CarInterface.get_non_essential_params(GM.CHEVROLET_VOLT)
+    VM = VehicleModel(CP)
+
+    def aligning(lat_accel, roll):
+      controller = LatControlSteer(CP.as_reader(), CarInterface(CP), DT_CTRL)
+      m = controller.model
+      CS = car.CarState.new_message(vEgo=12.)
+      CS.steeringAngleDeg = math.degrees(VM.get_steer_from_curvature(lat_accel / CS.vEgo ** 2, CS.vEgo, roll))
+      params = log.VehicleParameters.new_message(roll=roll)
+      for _ in range(300):
+        _, _, lac_log = controller.update(True, CS, VM, params, False, -lat_accel / CS.vEgo ** 2, False, 0.2)
+      return lac_log.f * m.steer_max_nm - m.c - controller.tanh_ff, m
+
+    bank = math.radians(5.)
+    straight_on_bank, m = aligning(0., bank)
+    self.assertAlmostEqual(straight_on_bank, aligning(ACCELERATION_DUE_TO_GRAVITY * math.sin(bank), 0.)[0], places=4)
+    # a 3 m/s^2 right turn banked 6.7° right side down: the bank takes 1.15 m/s^2 of it
+    banked_turn, _ = aligning(-3., math.radians(6.7))
+    tire_accel = -3. + ACCELERATION_DUE_TO_GRAVITY * math.sin(math.radians(6.7))
+    self.assertAlmostEqual(banked_turn, m.k_la * m.a_s * math.tanh(tire_accel / m.a_s), places=4)
+    assert abs(m.k_la - 1.10 * (1 + LEAN_PER_ACCEL * ACCELERATION_DUE_TO_GRAVITY)) < 1e-12
 
   def test_steer_yaw_correction_without_gyro(self):
     CarInterface = interfaces[GM.CHEVROLET_VOLT]
@@ -185,12 +263,13 @@ class TestLatControl(OpenpilotTestCase):
     controller = LatControlSteer(CP.as_reader(), CarInterface(CP), DT_CTRL)
     CS = car.CarState.new_message()
     CS.vEgo = 12
-    # Adverse road roll makes the feedforward exceed even the new 4 Nm budget.
-    params = log.VehicleParameters.new_message(roll=0.1)
-    CS.steeringAngleDeg = math.degrees(VM.get_steer_from_curvature(0.045, CS.vEgo, params.roll))  # asked for 0.05 (left)
+    # A right turn on adverse camber: the tires' saturated aligning torque, the offset and the centering together exceed
+    # the 4 Nm budget.
+    params = log.VehicleParameters.new_message(roll=-0.1)
+    CS.steeringAngleDeg = math.degrees(VM.get_steer_from_curvature(-0.045, CS.vEgo, params.roll))  # asked for 0.05 (right)
     for _ in range(500):
-      output, _, lac_log = controller.update(True, CS, VM, params, False, -0.05, False, 0.2)
-    assert output == controller.steer_max and lac_log.saturated
+      output, _, lac_log = controller.update(True, CS, VM, params, False, 0.05, False, 0.2)
+    assert output == -controller.steer_max and lac_log.saturated
     assert abs(controller.pid.i) < 0.05
 
   def test_four_nm_preserves_unsaturated_physical_torque(self):

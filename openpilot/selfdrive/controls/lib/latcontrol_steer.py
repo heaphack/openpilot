@@ -14,14 +14,17 @@ from openpilot.selfdrive.controls.lib.latcontrol_torque import INTERP_SPEEDS, KP
 
 # This controller commands the torque the steering column needs, from a model of the column identified from drives:
 #
-#   LKA torque = k_la * a_s * tanh((lateral accel + g * sin(camber)) / a_s)   tire aligning torque, saturating with grip
+#   LKA torque = tire(lateral accel + g * sin(camber))                        tire aligning torque, saturating with grip
 #              + c                                                            offset
 #              + Kc * tanh((angle - thc) / wc)                                rack centering (geometry + EPS active return)
 #              + b * steering rate + Fc * tanh(steering rate / w)             damping and friction
 #
+#   tire(x) = w * left(x) + (1 - w) * right(x),  w = (1 + tanh(x / blend)) / 2,  each side k * x / (1 + |x| / a)
+#
 # The tires push sideways with the turn's lateral accel and against the road's camber together: gravity along a banked
-# road loads them like a turn does, and they saturate on the total. The camber comes from the device's roll with the
-# body's lean taken out (see LEAN_PER_ACCEL).
+# road loads them like a turn does, and they saturate on the total. The column takes more torque loaded to the left than
+# to the right, so each side has its own gain and saturation, blended through zero load (see STEER_MODELS). The camber
+# comes from the device's roll with the body's lean taken out (see LEAN_PER_ACCEL).
 #
 # The feedforward applies that model to the planned path, so the wheel gets the torque to turn in, overcome friction
 # and hold against the centering torque without waiting for an error. Feedback is LatControlTorque's: a delay-aligned
@@ -126,8 +129,9 @@ STICK_LOCKOUT_ERROR = 0.10  # m/s^2
 STICK_LOCKOUT_VERSION_BIT = 16  # set in torqueState.version while the lockout and the push are both on
 
 # Live tuning on a tuning drive (the LateralTune param, set with tools/lateral_tune.py): these knobs, held to these
-# ranges, blend in over TUNE_RAMP from the values in use, so a change never steps the torque. k_la carries the road camber
-# with it (camber loads the tires like lateral accel). The EPS limits, the torque ceiling and the panda's checks stay as they are
+# ranges, blend in over TUNE_RAMP from the values in use, so a change never steps the torque. k_la scales the tires' whole
+# curve by k_la over its shipped value, and carries the road camber with it (camber loads the tires like lateral accel).
+# The EPS limits, the torque ceiling and the panda's checks stay as they are
 TUNE_RAMP = 2.0  # s
 TUNE_LIMITS = {
   'kp_scale': (0.5, 2.0),  # x the feedback's proportional gain at every speed
@@ -149,8 +153,10 @@ TUNED_VERSION_BIT = 4  # set in torqueState.version while LateralTune differs fr
 
 @dataclass(frozen=True)
 class ColumnModel:
-  k_la: float     # Nm per m/s^2 the tires push with (turn and road camber)
-  a_s: float      # m/s^2, scale of the aligning torque saturation
+  k_la: float     # Nm per m/s^2, the gain of the tanh the tire curve replaced: LateralTune's knob, see tire_torque
+  tire_left: tuple[float, float]   # Nm per m/s^2 and m/s^2: the aligning torque's gain and saturation scale, loaded left
+  tire_right: tuple[float, float]  # the same, loaded right
+  tire_blend: float                # m/s^2 of load the two sides blend over through zero
   c: float        # Nm
   Kc: float       # Nm
   wc: float       # deg
@@ -168,11 +174,21 @@ class ColumnModel:
 # as the road's, the body's lean included. Written with the camber, that fit is 1.10 * (1 + LEAN_PER_ACCEL * g) = 1.18 on
 # the tires' total wherever the aligning torque is linear. Damping didn't show beyond the friction term, so b = 0. c also
 # absorbs the roll bias of how the device is mounted, and thc moves with the alignment. The aligning torque falls below
-# linear from ~1.5 m/s^2 (0.3 Nm short at 2-2.5, 1 Nm at 3-4), the same with the driver's torque doing the steering in
-# manual driving, so it is the tires, not the controller; a_s fits both. The EPS slew is from its firmware (at a 100 Hz
-# tick)
+# linear from ~1.5 m/s^2, the same with the driver's torque doing the steering in manual driving, so it is the tires, not
+# the controller. The EPS slew is from its firmware (at a 100 Hz tick).
+#
+# The tire curve is from 28 drives at the 4 Nm limit (8.5 h, 2026-11-09 to 12-07): the torque the EPS delivered, less the
+# offset, centering and friction terms, against the load the car achieved (speed x yaw rate + g * sin(camber)), fit to
+# each drive's mean per 0.4 m/s^2 of load within +-2.4. The curve it replaces, k_la * 3 * tanh(load / 3), asked too far
+# to the right on both sides of those drives: at 2-2.4 m/s^2, 0.26 Nm too much in right turns and 0.40 Nm too little in
+# left turns, which no one gain fixes. Each side now has its own gain and saturation scale, blended over tire_blend so
+# the torque and its slope are continuous through zero load, where the torque is still zero. Refit without each day in
+# turn, it misses that day's drive-and-load means by 0.10 Nm on average, against 0.23. Past +-2.4 m/s^2 the drives are
+# thin (36 s to the right, 6 s to the left), and the fit is on the achieved load where the feedforward applies it to the
+# planned one. k_la stays the knob it was: the curve is scaled by k_la over its shipped value
 STEER_MODELS = {
-  "CHEVROLET_VOLT": ColumnModel(k_la=1.10 * (1. + LEAN_PER_ACCEL * ACCELERATION_DUE_TO_GRAVITY), a_s=3.0, c=-0.644, Kc=0.605,
+  "CHEVROLET_VOLT": ColumnModel(k_la=1.10 * (1. + LEAN_PER_ACCEL * ACCELERATION_DUE_TO_GRAVITY), tire_left=(1.798, 4.134),
+                                 tire_right=(1.216, 5.492), tire_blend=0.20, c=-0.644, Kc=0.605,
                                  wc=5.0, thc=-0.5, b=0.0, Fc=0.364, steer_max_nm=4.0, eps_slew_bp=(16.68, 50.03),
                                  eps_slew_v=(8.0, 2.4)),
 }
@@ -347,13 +363,28 @@ class LatControlSteer(LatControl):
     m = self.model
     return float(np.interp(v, m.eps_slew_bp, m.eps_slew_v)) * STEER_LIMITED_LAG / m.steer_max_nm + 0.01
 
+  def tire_torque(self, tire_accel):
+    """the tires' aligning torque [Nm, left positive] where they push with tire_accel [m/s^2, left positive: the turn and
+    the road camber], and its slope there [Nm per m/s^2]. Each side is k * x / (1 + |x| / a), and the two blend through
+    zero load; the slope is the blended curve's own, the blend's share included. LateralTune's k_la scales both"""
+    m = self.model
+    (k_left, a_left), (k_right, a_right) = m.tire_left, m.tire_right
+    sat_left, sat_right = 1. + abs(tire_accel) / a_left, 1. + abs(tire_accel) / a_right
+    left, right = k_left * tire_accel / sat_left, k_right * tire_accel / sat_right
+    t = math.tanh(tire_accel / m.tire_blend)
+    w = (1. + t) / 2.
+    torque = w * left + (1. - w) * right
+    slope = w * k_left / sat_left ** 2 + (1. - w) * k_right / sat_right ** 2 + (1. - t * t) / (2. * m.tire_blend) * (left - right)
+    gain = m.k_la / self.base_model.k_la
+    return gain * torque, gain * slope
+
   def column_stiffness(self, VM, v, angle, tire_accel):
     """Nm of column torque per m/s^2 of lateral accel here: the tires' aligning torque where they push with tire_accel
     (the turn and the road camber), and the rack centering over the steering angle that lateral accel takes at this speed"""
     m = self.model
     u = max(v, 1.)
     deg_per_accel = math.degrees(VM.get_steer_from_curvature(1. / u ** 2, u, 0.))
-    return m.k_la / math.cosh(tire_accel / m.a_s) ** 2 + m.Kc / m.wc / math.cosh((angle - m.thc) / m.wc) ** 2 * deg_per_accel
+    return self.tire_torque(tire_accel)[1] + m.Kc / m.wc / math.cosh((angle - m.thc) / m.wc) ** 2 * deg_per_accel
 
   def slope_scale(self, VM, v, angle, tire_accel):
     """what the feedback is scaled by here: the column's slope against straight ahead on a level road at this speed, to the
@@ -412,7 +443,7 @@ class LatControlSteer(LatControl):
       self.tanh_ff += float(np.clip(tanh_ff - self.tanh_ff, -max_step, max_step))
     else:
       self.tanh_ff = tanh_ff
-    ff = m.k_la * m.a_s * math.tanh((desired_lateral_accel + camber_accel) / m.a_s) + m.c + m.b * rate_desired + self.tanh_ff
+    ff = self.tire_torque(desired_lateral_accel + camber_accel)[0] + m.c + m.b * rate_desired + self.tanh_ff
 
     # the direction the driver steers (their torque, left positive like ours), for DRIVER_STEER_HOLD after a press
     if CS.steeringPressed:

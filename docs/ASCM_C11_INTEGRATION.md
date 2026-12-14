@@ -779,3 +779,33 @@ the controller, ASCM engagement/event, paramsd and torqued suites, **67 passed,
 54 subtests passed**; ruff clean. The comma four page was rendered in every
 state with the headless raylib backend. Not run on the device or driven. Build,
 logs and renders are in `~/volt_logs/roll_mount_offset_2026-12-06/`.
+
+## Gold upstream integration — 2026-12-14
+
+`gold-volt-12-14-26` merges `gold-volt-11-25-26` at `6c69ef95d` with
+commaai's December 14 `nightly-chestnut` snapshot `efceb2c46`. The nightly
+snapshots have independent histories, so the merge uses the November 25
+snapshot `9bca49532` as its three-way base. The new nightly requires AGNOS 20.8.
+
+Upstream assigned event 106 to `sleepWarning`. This branch moves
+`ascmUnavailable` to 109 and keeps `ascmOemOwned` at 107 and
+`ascmCommandGap` at 108. Use the November 25 branch's schema to read its
+logs, where event 106 meant `ascmUnavailable`. The ELM327 test now checks
+all 256 first-byte values for both GM diagnostic addresses.
+
+The prebuilt Panda and body firmware and bootstubs were rebuilt from merge
+`3f02a54e1` with version `DEV-3f02a54e-DEBUG`. Both applications passed the
+debug signature, length, version and CRC32 checks. Both applications and
+bootstubs matched their ELF binaries. All nine model files matched upstream.
+
+The existing ARM64 parameter library matched a fresh build after excluding
+debug sections and the build ID. Under QEMU, all 136 upstream keys retained
+their types and defaults. The three lateral tuning keys and
+`RollMountOffsetDeg` passed persistence and clearing checks.
+
+Host validation covered safety (3,797 passed, 1,603 skipped), GM cars,
+interfaces, fingerprinting and lateral limits (807 passed, 208 skipped),
+ASCM, controls, roll calibration and parameters (86 passed), and driver
+monitoring, alert management and state transitions (28 passed). Application
+tests used native host IPC and parameters with substitutes for unused
+calibration, model and EKF imports. No device startup or road test was run.

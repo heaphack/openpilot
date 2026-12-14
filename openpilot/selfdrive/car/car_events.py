@@ -3,6 +3,7 @@ from opendbc.car.structs import car
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.interfaces import MAX_CTRL_SPEED
+from opendbc.car.gm.ascm import command_gaps
 from opendbc.car.toyota.values import ToyotaFlags
 from opendbc.car.gm.values import GMFlags
 
@@ -33,6 +34,8 @@ class CarEvents:
         events.add(EventName.ascmOemOwned)
       elif not CS.ascmReady:
         events.add(EventName.ascmUnavailable)
+      elif CS.canValid and command_gaps(CS.ascmMpu1, CS.ascmMpu2):
+        events.add(EventName.ascmCommandGap)
 
     if self.CP.brand == 'chrysler':
       # Low speed steer alert hysteresis logic

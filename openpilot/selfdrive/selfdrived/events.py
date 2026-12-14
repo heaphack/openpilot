@@ -7,6 +7,7 @@ from collections.abc import Callable
 
 from openpilot.cereal import log
 from opendbc.car.structs import car
+from opendbc.car.gm.ascm import command_gaps
 import openpilot.cereal.messaging as messaging
 from openpilot.common.constants import CV
 from openpilot.common.git import get_short_branch
@@ -227,6 +228,13 @@ def get_display_speed(speed_ms: float, metric: bool) -> str:
 # ********** alert callback functions **********
 
 AlertCallbackType = Callable[[car.CarParams, car.CarState, messaging.SubMaster, bool, int, log.ControlsState], Alert]
+
+
+def ascm_command_gap_alert(CP, CS, sm, metric, soft_disable_time, controls_state) -> Alert:
+  streams = command_gaps(CS.ascmMpu1, CS.ascmMpu2)
+  detail = f"{streams[0]} signal recovered" if len(streams) == 1 else "Command signals recovered"
+  return Alert("ASCM command gap", detail, AlertStatus.userPrompt, AlertSize.mid,
+               Priority.LOW, VisualAlert.none, AudibleAlert.none, 2.)
 
 
 def soft_disable_alert(alert_text_2: str) -> AlertCallbackType:
@@ -917,6 +925,10 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   EventName.ascmUnavailable: {
     ET.NO_ENTRY: NoEntryAlert("ASCM not ready. Check status and cycle cruise main."),
     ET.IMMEDIATE_DISABLE: ImmediateDisableAlert("ASCM unavailable"),
+  },
+
+  EventName.ascmCommandGap: {
+    ET.WARNING: ascm_command_gap_alert,
   },
 
   EventName.accFaulted: {

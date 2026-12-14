@@ -120,6 +120,7 @@ struct OnroadEvent @0xc4fa6047f024e718 {
     carNotReady @103;
     ascmUnavailable @106;
     ascmOemOwned @107;
+    ascmCommandGap @108;
     steerTimeLimit @83;
     vehicleSensorsInvalid @84;
     locationdTemporaryError @85;

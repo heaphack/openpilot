@@ -16,6 +16,10 @@ class Owner(IntEnum):
 
 STATUS_TIMEOUT = 0.160
 OUTPUT_TIMEOUT = (0.220, 0.160, 0.160, 0.160)  # steering, gas, UI, brake
+# Two 100 ms idle periods, then allow for a status report and host polling.
+IDLE_STEERING_TIMEOUT = 0.270
+# All four legal zero-torque, inactive 0x180 payloads, including counter and checksum.
+IDLE_STEERING_FRAMES = tuple(((idx << 28) | (-idx & 0xfff)).to_bytes(4, "big") for idx in range(4))
 PENDING_TIMEOUT = 0.750
 
 
@@ -51,6 +55,26 @@ def decode(address, data, bus, *, extended=False, remote=False):
   return Report(Owner(owner), available, forwarding_permitted, seq, generation, mode, reason, completed, bytes(data))
 
 
+def command_gaps(mpu1: bytes, mpu2: bytes) -> tuple[str, ...]:
+  """Read warning nibbles from a pair already accepted by the c11 supervisor."""
+  if len(mpu1) != 8 or len(mpu2) != 8 or (mpu1[3] == 0 and mpu2[3] == 0xF0):
+    return ()
+  try:
+    left = decode(0x37D, mpu1, 1)
+    right = decode(0x37C, mpu2, 2)
+  except ValueError:
+    return ()
+  if left.generation != right.generation or any(
+    r.owner != Owner.OPENPILOT or not r.available or not r.forwarding_permitted or any(m != 1 for m in r.modes)
+    for r in (left, right)
+  ):
+    return ()
+  # LIVE + reason 1 means one skipped counter. FAULT + reason 1 retains
+  # the original loss-of-qualification semantics and cannot reach this point.
+  return tuple(name for name, reason in zip(("Steering", "Gas/regen", "Brake"), left.reasons + right.reasons, strict=True)
+               if reason == 1)
+
+
 @dataclass
 class Stream:
   report: Report | None = None
@@ -67,17 +91,39 @@ class AscmSupervisor:
     self.pending_epoch = 0
     self.set_released = False
     self.reason = "Waiting for both c11 status streams"
+    self.idle_requested = False
+    self.idle_output_at: float | None = None
+    self.idle_completed = False
+
+  def set_steering_idle(self, idle: bool):
+    self.idle_requested = idle
+    if not idle:
+      self.idle_output_at = None
+      self.idle_completed = False
+
+  def output_timeouts(self):
+    return (IDLE_STEERING_TIMEOUT, *OUTPUT_TIMEOUT[1:]) if self.idle_completed else OUTPUT_TIMEOUT
 
   def invalidate(self, reason):
     # Preserve the last local modes/reasons for diagnosis, but discard all qualification.
     for stream in self.streams:
       stream.count = 0
       stream.progress = [None] * len(stream.progress)
+    self.set_steering_idle(False)
     self.epoch += 1
     self.pending_until = None
     self.reason = reason
 
   def receive(self, address, data, bus, now):
+    if address == 0x180 and bus == 0:
+      # Only the ASCM's PT output can corroborate an idle request. Never credit
+      # an echo, an outgoing request or a PT frame as completion progress.
+      if self.idle_requested and data in IDLE_STEERING_FRAMES:
+        self.idle_output_at = now
+      else:
+        self.idle_output_at = None
+        self.idle_completed = False
+      return
     if (address, bus) not in ((0x37D, 1), (0x37C, 2)):
       return  # wrong buses/legacy IDs cannot qualify or refresh either stream
     stream = self.streams[address == 0x37C]
@@ -87,7 +133,7 @@ class AscmSupervisor:
       self.invalidate("Invalid c11 status")
       return
     old = stream.report
-    deadlines = OUTPUT_TIMEOUT[:3] if address == 0x37D else OUTPUT_TIMEOUT[3:]
+    deadlines = self.output_timeouts()[:3] if address == 0x37D else OUTPUT_TIMEOUT[3:]
     if any(t is not None and now - t > deadline for t, deadline in zip(stream.progress, deadlines, strict=False)):
       self.invalidate("ASCM output observation gap")
     if old is not None:
@@ -111,6 +157,11 @@ class AscmSupervisor:
           self.invalidate("Output counter restarted")
           break
         if delta:
+          if address == 0x37D and i == 0:
+            # Decide the deadline for the NEXT interval. A late idle frame
+            # cannot forgive an active stall or refresh a frozen completion.
+            self.idle_completed = self.idle_output_at is not None and 0 <= now - self.idle_output_at <= STATUS_TIMEOUT
+            self.idle_output_at = None
           stream.progress[i] = now
     stream.report, stream.received = report, now
     stream.count += 1
@@ -133,7 +184,7 @@ class AscmSupervisor:
     if any(t is None for t in progress):
       self.reason = "Waiting for all four ASCM outputs"
       return False
-    if any(not 0 <= now - t <= timeout for t, timeout in zip(progress, OUTPUT_TIMEOUT, strict=True)):
+    if any(not 0 <= now - t <= timeout for t, timeout in zip(progress, self.output_timeouts(), strict=True)):
       self.invalidate("ASCM output stalled")
       return False
     return True

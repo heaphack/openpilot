@@ -199,6 +199,8 @@ class CarController(CarControllerBase):
     if self.c11:
       # Independent final gate, including freshness at send time. Recovery cannot reactivate
       # a still-enabled controls process; it must first disengage and accept a new driver request.
+      # Restore the normal watchdog before evaluating any active steering request.
+      CS.ascm.set_steering_idle(self.CP.carFingerprint == CAR.CHEVROLET_VOLT and not (CC.latActive or self.last_steer_active))
       ready = CS.ascm.permitted(now_nanos * 1e-9) and CS.out.ascmReady
       # cruiseControl.cancel is a stock-PCM request, not a driver/session disable.
       # With pcmCruise=False controlsd asserts it when our ASCM enables ECU cruise.

@@ -30,7 +30,7 @@ static bool elm327_tx_hook(const CANPacket_t *msg) {
   // GM camera and PSCM use non-standard diagnostic addresses.
   if (gm_diag_addr && (len == 8U)) {
     // Only allow known frame types for ISO 15765-2
-    if ((msg->data[0] & 0xF0U) > 0x30U) {
+    if ((msg->data[0] >> 4) > 3U) {
       tx = false;
     }
   }

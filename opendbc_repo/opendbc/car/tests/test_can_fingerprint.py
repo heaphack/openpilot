@@ -1,6 +1,6 @@
 import unittest
 from opendbc.car.can_definitions import CanData
-from opendbc.car.car_helpers import FRAME_FINGERPRINT, can_fingerprint
+from opendbc.car.car_helpers import DIAGNOSTIC_ADDRS, FRAME_FINGERPRINT, can_fingerprint
 from opendbc.car.fingerprints import _FINGERPRINTS as FINGERPRINTS
 from opendbc.testing import parameterized
 
@@ -25,7 +25,7 @@ class TestCanFingerprint(unittest.TestCase):
   def test_ignores_diagnostics(self):
     # Volts query their own ECUs after a start, which can be while we're fingerprinting
     car_model = "CHEVROLET_VOLT"
-    addrs = FINGERPRINTS[car_model][0] | {addr: 8 for addr in range(0x7df, 0x7f0)}
+    addrs = FINGERPRINTS[car_model][0] | dict.fromkeys(DIAGNOSTIC_ADDRS, 8)
     can = [CanData(address=address, dat=b'\x00' * length, src=0) for address, length in addrs.items()]
 
     car_fingerprint, _ = can_fingerprint(lambda wait_for_one=False: [can])

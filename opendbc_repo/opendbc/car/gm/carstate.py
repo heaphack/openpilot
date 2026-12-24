@@ -140,6 +140,9 @@ class CarState(CarStateBase):
 
       if self.CP.carFingerprint not in SDGM_CAR:
         ret.stockAeb = cam_cp.vl["AEBCmd"]["AEBCmdActive"] != 0
+    elif self.CP.flags & GMFlags.ASCM_CONNECTED:
+      # It's active with AEBCmd2 at 128 before it brakes, stock ACC keeps controlling until then
+      ret.stockAeb = cam_cp.vl["AEBCmd"]["AEBCmdActive"] != 0 and cam_cp.vl["AEBCmd"]["AEBCmd2"] > 128
 
     if self.CP.flags & GMFlags.HAS_BSM:
       ret.leftBlindspot = pt_cp.vl["BCMBlindSpotMonitor"]["LeftBSM"] == 1

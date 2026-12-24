@@ -1,0 +1,127 @@
+"""
+Stops the messages openpilot replaces in a stock ASCM, so the ASCM can stay connected and keep doing AEB.
+
+It has a transmit enable bit for each message in RAM, which can be written over XCP. XCP is normally shut, but the ASCM
+answers it for 150 ms after a start, so it is restarted first. Nothing is stored: any restart makes it stock again.
+"""
+import contextlib
+import time
+
+from opendbc.car.can_definitions import CanData, CanRecvCallable, CanSendCallable
+from opendbc.car.carlog import carlog
+from opendbc.car.gm.values import GM_RX_OFFSET, CanBus
+from opendbc.car.isotp_parallel_query import IsoTpParallelQuery
+from opendbc.car.structs import CarParams
+from opendbc.car.xcp import CommandTimeoutError, XcpClient
+
+ASCM_ADDR = 0x24b
+# The software of its two processors. All addresses below belong to these versions
+ASCM_FW = {b'\x05\x0f\x1d\x15', b'\x05\x0f\x1d\x34'}
+
+XCP_SETTING_UNREAD = 0x40002818  # cleared when it reads the stored XCP setting, which is off and shuts XCP
+XCP_SETTING = 0x400093E8  # its copy of that setting. 0xa5 is on, which opens the second processor's XCP too
+
+
+class PandaAdapter:
+  """What XcpClient uses of a panda"""
+  def __init__(self, can_recv: CanRecvCallable, can_send: CanSendCallable):
+    self._can_recv, self._can_send = can_recv, can_send
+
+  def can_clear(self, bus: int) -> None:
+    self._can_recv()
+
+  def can_recv(self) -> list[tuple[int, bytes, int]]:
+    return [(msg.address, msg.dat, msg.src) for packet in self._can_recv(wait_for_one=True) for msg in packet]
+
+  def can_send(self, addr: int, dat: bytes, bus: int) -> None:
+    self._can_send([CanData(addr, dat, bus)])
+
+
+def stock_active(can_recv: CanRecvCallable) -> bool:
+  """Watches for stock ACC or AEB for 1 s. AEBCmd goes inactive for 0.3 s between the braking phases of one event"""
+  end = time.monotonic() + 1.
+  while time.monotonic() < end:
+    for addr, dat, bus in (msg for packet in can_recv(wait_for_one=True) for msg in packet):
+      if (bus, addr) == (CanBus.CHASSIS, 0x320) and dat[0] & 0x08:  # AEBCmdActive
+        return True
+      if (bus, addr) == (CanBus.POWERTRAIN, 0x1C4) and dat[1] >> 5:  # CruiseState
+        return True
+  return False
+
+
+def connect(xcp: XcpClient) -> None:
+  """Repeats it for 0.5 s, the ASCM doesn't answer right after a restart"""
+  end = time.monotonic() + 0.5
+  while True:
+    try:
+      xcp.connect()
+      return
+    except CommandTimeoutError:
+      if time.monotonic() > end:
+        raise
+
+
+def write(xcp: XcpClient, addr: int, dat: bytes) -> None:
+  xcp.set_mta(addr)
+  xcp.download(dat)
+
+
+def clear_bits(xcp: XcpClient, addr: int, bits: bytes) -> None:
+  dat = xcp.short_upload(len(bits), 0, addr)
+  write(xcp, addr, bytes(d & ~b for d, b in zip(dat, bits, strict=True)))
+
+
+def disable_ascm_lka_acc(car_fw: list[CarParams.CarFw], can_recv: CanRecvCallable, can_send: CanSendCallable) -> bool:
+  def query(request: bytes, response: bytes) -> bytes | None:
+    q = IsoTpParallelQuery(can_send, can_recv, CanBus.POWERTRAIN, [ASCM_ADDR], [request], [response], response_offset=GM_RX_OFFSET)
+    return next(iter(q.get_data(0.3).values()), None)
+
+  def restart() -> None:
+    query(b'\xae\x03\x02', b'\xee\x03')
+
+  panda = PandaAdapter(can_recv, can_send)
+  mpu1 = XcpClient(panda, 0x6F2, 0x6F3, CanBus.POWERTRAIN, timeout=0.05)
+  mpu2 = XcpClient(panda, 0x6F2, 0x6F3, CanBus.CHASSIS, timeout=0.05)
+
+  if not ASCM_FW <= {fw.fwVersion for fw in car_fw if fw.address == ASCM_ADDR}:
+    carlog.error("ascm LKA and ACC not disabled: unknown software")
+    return False
+
+  if stock_active(can_recv):
+    carlog.error("ascm LKA and ACC not disabled: stock ACC or AEB is active")
+    return False
+
+  # With any other stored values, XCP during the start would hold the ASCM in its boot loader until its power is cut
+  if query(b'\x1a\x40', b'\x5a\x40') != b'\x00' or query(b'\x23\x40\x00\x93\xec\x00\x02', b'\x63\x40\x00\x93\xec') != b'\xdc\xba':
+    carlog.error("ascm LKA and ACC not disabled: unexpected stored values")
+    return False
+
+  try:
+    restart()
+    connect(mpu1)
+    write(mpu1, XCP_SETTING_UNREAD, b'\x00')  # skips the stored setting, so XCP stays open
+    write(mpu1, XCP_SETTING, b'\xa5')
+    time.sleep(1.)  # its messages are back after 0.7 s
+
+    # Stop each processor's messages: the ones it may send, then the ones it's sending.
+    # In this order, stock ACC can't engage without its brake message if this gets no further than the first processor
+    connect(mpu1)
+    clear_bits(mpu1, 0x40009B38, b'\x0c\x40\x0c')  # 0x180, 0x2CB, 0x370, 0x409, 0x40A
+    clear_bits(mpu1, 0x40009B2C, b'\x0c\x40\x0c')
+    connect(mpu2)
+    clear_bits(mpu2, 0x400068A0, b'\x10')  # 0x315
+    clear_bits(mpu2, 0x4000689C, b'\x10')
+
+    # Shut XCP again
+    write(mpu1, XCP_SETTING, b'\x00')
+    for xcp, open_addr in ((mpu1, 0x4000953C), (mpu2, 0x400063C4)):
+      with contextlib.suppress(CommandTimeoutError):  # it's shut before it can answer
+        write(xcp, open_addr, b'\x00')
+
+    carlog.warning("ascm LKA and ACC disabled")
+    return True
+  except Exception:
+    carlog.exception("ascm LKA and ACC not disabled, making it stock again")
+    if not stock_active(can_recv):  # also gives it time to start
+      restart()
+    return False

@@ -4,7 +4,7 @@ from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.lateral import apply_driver_steer_torque_limits
 from opendbc.car.gm import gmcan
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.gm.values import DBC, CanBus, CarControllerParams, CruiseButtons
+from opendbc.car.gm.values import DBC, CanBus, CarControllerParams, GMFlags, CruiseButtons
 from opendbc.car.interfaces import CarControllerBase
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
@@ -30,6 +30,10 @@ class CarController(CarControllerBase):
 
     self.lka_steering_cmd_counter = 0
     self.lka_icon_status_last = (False, False)
+
+    ascm_connected = self.CP.flags & GMFlags.ASCM_CONNECTED
+    # With the ASCM unplugged, openpilot has to send the messages the radar needs
+    self.radar_needs_msgs = not self.CP.radarUnavailable and not ascm_connected
 
     self.params = CarControllerParams(self.CP)
 
@@ -120,7 +124,7 @@ class CarController(CarControllerBase):
 
       # Radar needs to know current speed and yaw rate (50hz),
       # and that ADAS is alive (10hz)
-      if not self.CP.radarUnavailable:
+      if self.radar_needs_msgs:
         tt = self.frame * DT_CTRL
         time_and_headlights_step = 10
         if self.frame % time_and_headlights_step == 0:

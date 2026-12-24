@@ -68,6 +68,8 @@ class GMSafetyFlags(IntFlag):
 class GMFlags(IntFlag):
   # Detected flags
   HAS_BSM = 1  # blind spot monitoring
+  # TODO: set this on SDGM cars too, their ASCM stays connected behind a relay
+  ASCM_CONNECTED = 2  # still does AEB and feeds the radar
 
 
 class Footnote(Enum):

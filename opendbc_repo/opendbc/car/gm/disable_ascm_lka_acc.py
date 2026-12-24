@@ -9,7 +9,7 @@ import time
 
 from opendbc.car.can_definitions import CanData, CanRecvCallable, CanSendCallable
 from opendbc.car.carlog import carlog
-from opendbc.car.gm.values import GM_RX_OFFSET, CanBus
+from opendbc.car.gm.values import GM_RX_OFFSET, AccState, CanBus
 from opendbc.car.isotp_parallel_query import IsoTpParallelQuery
 from opendbc.car.structs import CarParams
 from opendbc.car.xcp import CommandTimeoutError, XcpClient
@@ -44,7 +44,7 @@ def stock_active(can_recv: CanRecvCallable) -> bool:
     for addr, dat, bus in (msg for packet in can_recv(wait_for_one=True) for msg in packet):
       if (bus, addr) == (CanBus.CHASSIS, 0x320) and dat[0] & 0x08:  # AEBCmdActive
         return True
-      if (bus, addr) == (CanBus.POWERTRAIN, 0x1C4) and dat[1] >> 5:  # CruiseState
+      if (bus, addr) == (CanBus.POWERTRAIN, 0x1C4) and dat[1] >> 5 not in (AccState.OFF, AccState.FAULTED):  # CruiseState
         return True
   return False
 

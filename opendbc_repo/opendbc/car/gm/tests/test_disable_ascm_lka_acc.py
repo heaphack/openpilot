@@ -150,6 +150,15 @@ class TestDisableAscmLkaAcc(unittest.TestCase):
     assert not car.run(ascm.disable_ascm_lka_acc, CAR_FW)
     assert not car.sent
 
+  def test_already_disabled(self):
+    # openpilot restarted, and ACC is faulted because nothing sent the ASCM's messages in the meantime
+    car = FakeAscm()
+    assert car.run(ascm.disable_ascm_lka_acc, CAR_FW)
+    car.sleep(10.)
+    car.cruise_state = 3
+    assert car.run(ascm.disable_ascm_lka_acc, CAR_FW)
+    assert {msg for msg in MSGS if not car.sends(msg)} == STOPPED_MSGS
+
   @parameterized("addr", [0x400093E8, 0x400093EC])
   def test_stored_values(self, addr):
     # XCP during a start would now reach the boot loader

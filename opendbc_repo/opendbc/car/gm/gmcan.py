@@ -1,5 +1,9 @@
 from opendbc.car.can_definitions import CanData
-from opendbc.car.gm.values import CAR
+from opendbc.car.gm.values import CAR, CanBus
+
+
+def create_ascm_restart():
+  return CanData(0x24B, b"\x03\xae\x03\x02\x00\x00\x00\x00", CanBus.POWERTRAIN)
 
 
 def create_buttons(packer, bus, idx, button):

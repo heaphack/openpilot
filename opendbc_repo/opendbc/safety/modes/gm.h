@@ -127,6 +127,13 @@ static bool gm_tx_hook(const CANPacket_t *msg) {
     }
   }
 
+  // DIAGNOSTICS: only the request to restart the ASCM ("\x03\xAE\x03\x02\x00\x00\x00\x00") is allowed
+  if (msg->addr == 0x24BU) {
+    if (GET_BYTES_64_LE(msg, 0, 8) != 0x000000000203AE03ULL) {
+      tx = false;
+    }
+  }
+
   // BUTTONS: used for resume spamming and cruise cancellation with stock longitudinal
   if (safety_setup.gm_pcm_cruise && (msg->addr == 0x1E1U)) {
     uint8_t button = (msg->data[5] >> 4) & 0x7U;
@@ -160,6 +167,7 @@ static safety_config gm_init(uint16_t param) {
     {0x40A, 0, 7, .check_relay = false},
     {0x2CB, 0, 8, .check_relay = true},
     {0x370, 0, 6, .check_relay = false},
+    {0x24B, 0, 8, .check_relay = false},  // ASCM diagnostics
     {0xA1, 1, 7, .check_relay = false},
     {0x306, 1, 8, .check_relay = false},
     {0x308, 1, 7, .check_relay = false},

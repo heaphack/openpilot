@@ -31,9 +31,10 @@ class CarController(CarControllerBase):
     self.lka_steering_cmd_counter = 0
     self.lka_icon_status_last = (False, False)
 
-    ascm_connected = self.CP.flags & GMFlags.ASCM_CONNECTED
+    self.ascm_connected = self.CP.flags & GMFlags.ASCM_CONNECTED
     # With the ASCM unplugged, openpilot has to send the messages the radar needs
-    self.radar_needs_msgs = not self.CP.radarUnavailable and not ascm_connected
+    self.radar_needs_msgs = not self.CP.radarUnavailable and not self.ascm_connected
+    self.ignition_last = False
 
     self.params = CarControllerParams(self.CP)
 
@@ -156,6 +157,11 @@ class CarController(CarControllerBase):
       # Silence "Take Steering" alert sent by camera, forward PSCMStatus with HandsOffSWlDetectionStatus=1
       if self.frame % 10 == 0:
         can_sends.append(gmcan.create_pscm_status(self.packer_pt, CanBus.CAMERA, CS.pscm_status))
+
+    # Restart the ASCM when the car is turned off, so that it's stock again even if the car is soon turned back on
+    if self.ascm_connected and self.ignition_last and not CS.ignition:
+      can_sends.append(gmcan.create_ascm_restart())
+    self.ignition_last = CS.ignition
 
     new_actuators = actuators.as_builder()
     new_actuators.torque = self.apply_torque_last / self.params.STEER_MAX

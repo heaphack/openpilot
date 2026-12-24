@@ -220,3 +220,23 @@ class TestAscmConnected(unittest.TestCase):
 
     # openpilot must not go on if the ASCM is gone
     assert CI.update([((i + 13) * int(4e7), [])]).canTimeout
+
+  @parameterized("connected", [True, False])
+  def test_restart_at_ignition_off(self, connected):
+    CI = self.get_interface(connected)
+    car = FakeAscm()
+    if connected:
+      CI.CP.carFw = CAR_FW
+      car.run(CI.init, CI.CP)
+      car.sleep(1.)
+      assert not car.stock
+
+    # recorded: run, then off
+    for i, dat in enumerate([None] * 10 + ["a20a00000800007a"] * 10 + ["a00a00000800007a"] * 10):
+      CI.update([(i * int(1e8), [CanData(0x1F1, bytes.fromhex(dat), CanBus.POWERTRAIN)] if dat else [])])
+      _, can_sends = CI.apply(structs.CarControl().as_reader(), i * int(1e8))
+      restarts = [CanData(*msg) for msg in can_sends if msg[0] == ascm.ASCM_ADDR]
+      assert len(restarts) == (connected and i == 20)
+      car.can_send(restarts)
+    car.sleep(1.)
+    assert car.stock

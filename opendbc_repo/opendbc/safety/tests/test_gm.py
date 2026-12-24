@@ -153,7 +153,7 @@ class TestGmEVSafetyBase(TestGmSafetyBase):
 
 
 class TestGmAscmSafety(GmLongitudinalBase, TestGmSafetyBase):
-  TX_MSGS = [[0x180, 0], [0x409, 0], [0x40A, 0], [0x2CB, 0], [0x370, 0],  # pt bus
+  TX_MSGS = [[0x180, 0], [0x409, 0], [0x40A, 0], [0x2CB, 0], [0x370, 0], [0x24B, 0],  # pt bus
              [0xA1, 1], [0x306, 1], [0x308, 1], [0x310, 1],  # obs bus
              [0x315, 2]]  # ch bus
   FWD_BLACKLISTED_ADDRS: dict[int, list[int]] = {}
@@ -168,6 +168,16 @@ class TestGmAscmSafety(GmLongitudinalBase, TestGmSafetyBase):
   @property
   def SAFETY_PARAM(self):
     return self.EXTRA_SAFETY_PARAM
+
+  def test_ascm_diagnostics(self):
+    # only the request to restart it
+    restart = b"\x03\xae\x03\x02\x00\x00\x00\x00"
+    self.assertTrue(self._tx(common.make_msg(0, 0x24B, dat=restart)))
+    for i in range(8):
+      for bit in range(8):
+        dat = bytearray(restart)
+        dat[i] ^= 1 << bit
+        self.assertFalse(self._tx(common.make_msg(0, 0x24B, dat=bytes(dat))))
 
 
 class TestGmAscmEVSafety(TestGmAscmSafety, TestGmEVSafetyBase):

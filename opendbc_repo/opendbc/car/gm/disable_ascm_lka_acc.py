@@ -115,8 +115,10 @@ def disable_ascm_lka_acc(car_fw: list[CarParams.CarFw], can_recv: CanRecvCallabl
     # Shut XCP again
     write(mpu1, XCP_SETTING, b'\x00')
     for xcp, open_addr in ((mpu1, 0x4000953C), (mpu2, 0x400063C4)):
-      with contextlib.suppress(CommandTimeoutError):  # it's shut before it can answer
-        write(xcp, open_addr, b'\x00')
+      with contextlib.suppress(CommandTimeoutError):
+        xcp.set_mta(open_addr)
+        xcp.timeout = 0.005  # it's shut before it can answer
+        xcp.download(b'\x00')
 
     carlog.warning("ascm LKA and ACC disabled")
     return True

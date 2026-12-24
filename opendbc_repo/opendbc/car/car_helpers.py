@@ -59,8 +59,8 @@ def can_fingerprint(can_recv: CanRecvCallable) -> tuple[str | None, dict[int, di
           finger[can.src][can.address] = len(can.dat)
 
         for b in candidate_cars:
-          # Ignore extended messages and VIN query response.
-          if can.src == b and can.address < 0x800 and can.address not in (0x7df, 0x7e0, 0x7e8):
+          # Ignore extended messages and diagnostics
+          if can.src == b and can.address < 0x800 and not 0x7df <= can.address <= 0x7ef:
             candidate_cars[b] = eliminate_incompatible_cars(can, candidate_cars[b])
 
       # if we only have one car choice and the time since we got our first

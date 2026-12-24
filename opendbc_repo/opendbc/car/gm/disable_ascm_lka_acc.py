@@ -68,7 +68,8 @@ def write(xcp: XcpClient, addr: int, dat: bytes) -> None:
 
 def clear_bits(xcp: XcpClient, addr: int, bits: bytes) -> None:
   dat = xcp.short_upload(len(bits), 0, addr)
-  write(xcp, addr, bytes(d & ~b for d, b in zip(dat, bits, strict=True)))
+  if any(d & b for d, b in zip(dat, bits, strict=True)):
+    write(xcp, addr, bytes(d & ~b for d, b in zip(dat, bits, strict=True)))
 
 
 def disable_ascm_lka_acc(car_fw: list[CarParams.CarFw], can_recv: CanRecvCallable, can_send: CanSendCallable) -> bool:
@@ -101,11 +102,10 @@ def disable_ascm_lka_acc(car_fw: list[CarParams.CarFw], can_recv: CanRecvCallabl
     connect(mpu1)
     write(mpu1, XCP_SETTING_UNREAD, b'\x00')  # skips the stored setting, so XCP stays open
     write(mpu1, XCP_SETTING, b'\xa5')
-    time.sleep(1.)  # its messages are back after 0.7 s
 
-    # Stop each processor's messages: the ones it may send, then the ones it's sending.
+    # Stop each processor's messages before the first one, 0.6 s after the restart: the ones it may send, then the ones
+    # it's sending in case it has started. Without any of those they must not be written, it could be about to start.
     # In this order, stock ACC can't engage without its brake message if this gets no further than the first processor
-    connect(mpu1)
     clear_bits(mpu1, 0x40009B38, b'\x0c\x40\x0c')  # 0x180, 0x2CB, 0x370, 0x409, 0x40A
     clear_bits(mpu1, 0x40009B2C, b'\x0c\x40\x0c')
     connect(mpu2)

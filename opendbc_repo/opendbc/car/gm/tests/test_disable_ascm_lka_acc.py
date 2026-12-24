@@ -28,24 +28,25 @@ class FakeAscm:
   """Answers as measured on a real one. Also the clock: time passes in can_recv and sleep"""
   def __init__(self, period=0.01):
     self.period = period
-    self.now = 100.
+    self.now = 70.
     self.rx: list[CanData] = []  # to be received by openpilot
     self.sent: list[CanData] = []
     self.cruise_state = 0
     self.aeb = lambda t: False
     self.stored = {0x400093E8: 0, 0x400093EC: 0xDC, 0x400093ED: 0xBA}
+    self.xcp_at = 0.5  # when the second processor's opens
     self.fail = None  # address of a write to reject, or "window" or "second processor" to not open XCP
     self.restarts = -1
     self.start()
-    self.started -= 30.
+    self.sleep(30.)
 
   def start(self):
     self.started = self.now
     self.restarts += 1
     self.xcp_open = {0: self.fail != "window", 2: False}
     self.mta = 0
-    self.mem = {**self.stored, **dict(ALLOWED.values()), 0x40002818: 1, 0x4000953C: 1, 0x400063C4: 0}
-    self.enable_allowed()
+    self.mem = {**self.stored, **dict(ALLOWED.values()), **dict.fromkeys(ALLOWED, 0), 0x40002818: 1, 0x4000953C: 1, 0x400063C4: 0}
+    self.seen = set()
 
   def enable_allowed(self):
     self.mem.update({enabled: self.mem[allowed] for enabled, (allowed, _) in ALLOWED.items()})
@@ -66,14 +67,15 @@ class FakeAscm:
     if uptime > 0.332 and self.mem[0x40002818]:
       self.mem.update({0x40002818: 0, 0x400093E8: self.stored[0x400093E8]})
       self.xcp_open[0] = False
-    if 0.332 < uptime < 0.504 and self.mem[0x400093E8] == 0xA5 and self.fail != "second processor":
+    if self.xcp_at < uptime < self.xcp_at + 0.01 and self.mem[0x400093E8] == 0xA5 and self.fail != "second processor":
       self.xcp_open[2] = True
-    if 8. < uptime < 8.01:
+    if 0.63 < uptime < 0.632 or 8. < uptime < 8.002:
       self.enable_allowed()
+    self.seen |= {msg for msg in MSGS if self.sends(msg)}
 
   def sends(self, msg):
     addr, bit = MSGS[msg]
-    return self.now - self.started > 0.7 and bool(self.mem[addr] & bit)
+    return self.now - self.started > 0.64 and bool(self.mem[addr] & bit)
 
   @property
   def stock(self):
@@ -137,11 +139,24 @@ class TestDisableAscmLkaAcc(unittest.TestCase):
   def test_disable(self, period):
     car = FakeAscm(period)
     assert car.run(ascm.disable_ascm_lka_acc, CAR_FW)
+    car.sleep(0.1)
     for _ in range(2):
       assert {msg for msg in MSGS if not car.sends(msg)} == STOPPED_MSGS
       assert not any(car.xcp_open.values()) and car.mem[0x400093E8] == 0
       car.sleep(10.)
     assert car.restarts == 1
+    assert car.seen == set(MSGS) - STOPPED_MSGS
+
+  @parameterized("xcp_at", [0.55 + 0.005 * i for i in range(30)])
+  def test_late(self, xcp_at):
+    # it starts sending 0x315 before, or while, that's stopped
+    car = FakeAscm()
+    car.xcp_at = xcp_at
+    assert car.run(ascm.disable_ascm_lka_acc, CAR_FW)
+    car.sleep(0.1)
+    for _ in range(2):
+      assert {msg for msg in MSGS if not car.sends(msg)} == STOPPED_MSGS
+      car.sleep(10.)
 
   @parameterized("cruise_state, aeb", [(1, lambda t: False), (4, lambda t: False), (0, lambda t: True), (0, lambda t: t > 0.28)])
   def test_stock_active(self, cruise_state, aeb):
@@ -157,6 +172,7 @@ class TestDisableAscmLkaAcc(unittest.TestCase):
     car.sleep(10.)
     car.cruise_state = 3
     assert car.run(ascm.disable_ascm_lka_acc, CAR_FW)
+    car.sleep(0.1)
     assert {msg for msg in MSGS if not car.sends(msg)} == STOPPED_MSGS
 
   @parameterized("addr", [0x400093E8, 0x400093EC])
@@ -167,7 +183,7 @@ class TestDisableAscmLkaAcc(unittest.TestCase):
     assert not car.run(ascm.disable_ascm_lka_acc, CAR_FW)
     assert car.restarts == 0 and all(msg.address == 0x24B for msg in car.sent)
 
-  @parameterized("fail", ["window", "second processor", 0x40002818, 0x400093E8, 0x40009B38, 0x40009B2C, 0x400068A0, 0x4000689C, 0x4000953C])
+  @parameterized("fail", ["window", "second processor", 0x40002818, 0x400093E8, 0x40009B38, 0x400068A0, 0x4000953C])
   def test_failed(self, fail):
     car = FakeAscm()
     car.fail = fail

@@ -79,6 +79,9 @@ class CarEvents:
         events.add(EventName.belowEngageSpeed)
       if CS.cruiseState.standstill:
         events.add(EventName.resumeRequired)
+      # Match stock ACC, which cancels when AEB brakes
+      if CS.stockAeb and self.CP.networkLocation == NetworkLocation.gateway:
+        events.add(EventName.pcmDisable)
 
     elif self.CP.brand == 'volkswagen':
       if self.CP.openpilotLongitudinalControl:

@@ -170,8 +170,11 @@ class TestGmAscmSafety(GmLongitudinalBase, TestGmSafetyBase):
     return self.EXTRA_SAFETY_PARAM
 
   def test_ascm_diagnostics(self):
-    # only the request to restart it
+    # only the request to restart it, and only if it's connected
     restart = b"\x03\xae\x03\x02\x00\x00\x00\x00"
+    self.assertFalse(self._tx(common.make_msg(0, 0x24B, dat=restart)))
+
+    self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM | GMSafetyFlags.ASCM_CONNECTED)
     self.assertTrue(self._tx(common.make_msg(0, 0x24B, dat=restart)))
     for i in range(8):
       for bit in range(8):
@@ -250,6 +253,32 @@ class TestGmIgnition(common.CanIgnitionSafetyTest):
 
   def _ignition_msg(self, value, counter=None, bus=0):
     return self.packer.make_can_msg_safety("BCMGeneralPlatformStatus", bus, {"SystemPowerMode": value})
+
+  def test_waits_for_ascm_restart(self):
+    reply = common.make_msg(0, 0x64B, dat=b"\x02\xee\x03\xaa\xaa\xaa\xaa\xaa")
+    self.safety.set_safety_hooks(CarParams.SafetyModel.gm, GMSafetyFlags.ASCM_CONNECTED)
+    self.safety.init_tests()
+
+    # a reply while the car is on changes nothing
+    self.assertTrue(self._send(self._on, 0))
+    self.assertTrue(self._ignition(reply, read=False))
+
+    # stays on until the reply, but the timeout keeps running
+    for _ in range(10):
+      self.assertTrue(self._send(self._off, 0, read=False))
+    self.assertTrue(self._ignition(common.make_msg(0, 0x64B, dat=b"\x03\x7f\xae\x78\xaa\xaa\xaa\xaa"), read=False))
+    self.assertFalse(self._ignition(reply, read=False))
+    self.assertFalse(self._send(self._off, 0))
+
+    # turned back on while waiting
+    self.assertTrue(self._send(self._on, 0))
+    self.assertTrue(self._send(self._off, 0, read=False))
+    self.assertTrue(self._send(self._on, 0))
+    self.assertTrue(self._ignition(reply, read=False))
+
+    # only in GM's safety mode
+    self.safety.set_safety_hooks(CarParams.SafetyModel.noOutput, GMSafetyFlags.ASCM_CONNECTED)
+    self.assertFalse(self._send(self._off, 0))
 
 
 if __name__ == "__main__":

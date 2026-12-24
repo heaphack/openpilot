@@ -129,7 +129,7 @@ static bool gm_tx_hook(const CANPacket_t *msg) {
 
   // DIAGNOSTICS: only the request to restart the ASCM ("\x03\xAE\x03\x02\x00\x00\x00\x00") is allowed
   if (msg->addr == 0x24BU) {
-    if (GET_BYTES_64_LE(msg, 0, 8) != 0x000000000203AE03ULL) {
+    if (!safety_setup.gm_ascm_connected || (GET_BYTES_64_LE(msg, 0, 8) != 0x000000000203AE03ULL)) {
       tx = false;
     }
   }
@@ -150,6 +150,7 @@ static bool gm_tx_hook(const CANPacket_t *msg) {
 static safety_config gm_init(uint16_t param) {
   const uint16_t GM_PARAM_HW_CAM = 1;
   const uint16_t GM_PARAM_EV = 4;
+  const uint16_t GM_PARAM_ASCM_CONNECTED = 8;
 
   // common safety checks assume unscaled integer values
   enum { GM_GAS_TO_CAN = 8 };  // 1 / 0.125
@@ -217,6 +218,7 @@ static safety_config gm_init(uint16_t param) {
   }
 
   safety_setup.gm_pcm_cruise = (safety_setup.gm_hw == GM_CAM);
+  safety_setup.gm_ascm_connected = GET_FLAG(param, GM_PARAM_ASCM_CONNECTED);
 
   safety_config ret;
   if (safety_setup.gm_hw == GM_CAM) {

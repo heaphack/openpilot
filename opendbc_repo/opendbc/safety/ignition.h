@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "opendbc/safety/can.h"
+#include "opendbc/safety/declarations.h"
 #include "opendbc/safety/helpers.h"
 
 // read and reset by panda's firmware
@@ -19,6 +20,9 @@ void ignition_can_hook(const CANPacket_t *msg);
 bool ignition_can = false;
 uint32_t ignition_can_cnt = 0U;
 
+// the car is off, but openpilot still has to restart the ASCM
+static bool gm_ascm_restart_pending = false;
+
 // previous message counter per ignition message, IGNITION_NO_COUNTER if none was seen yet
 static uint8_t prev_counter_rivian = IGNITION_NO_COUNTER;
 static uint8_t prev_counter_tesla = IGNITION_NO_COUNTER;
@@ -28,6 +32,7 @@ static uint8_t prev_counter_psa[3] = {IGNITION_NO_COUNTER, IGNITION_NO_COUNTER, 
 void ignition_can_reset(void) {
   ignition_can = false;
   ignition_can_cnt = 0U;
+  gm_ascm_restart_pending = false;
   prev_counter_rivian = IGNITION_NO_COUNTER;
   prev_counter_tesla = IGNITION_NO_COUNTER;
   prev_counter_vw_meb = IGNITION_NO_COUNTER;
@@ -40,8 +45,19 @@ void ignition_can_hook(const CANPacket_t *msg) {
   // GM exception
   if (msg_matches(msg, 0x1F1U, 0U, 8U)) {
     // SystemPowerMode (2=Run, 3=Crank Request)
-    ignition_can = GET_BIT(msg, 1U);
-    ignition_can_cnt = 0U;
+    bool ignition = GET_BIT(msg, 1U);
+    bool ascm_connected = (safety_setup.current_safety_mode == SAFETY_GM) && safety_setup.gm_ascm_connected;
+    gm_ascm_restart_pending = !ignition && ignition_can && ascm_connected;
+    if (!gm_ascm_restart_pending) {
+      ignition_can = ignition;
+      ignition_can_cnt = 0U;
+    }
+  }
+
+  // The ASCM's reply to the restart. Without one, ignition_can times out
+  if (gm_ascm_restart_pending && msg_matches(msg, 0x64BU, 0U, 8U) && (GET_BYTES_BE(msg, 0, 3) == 0x02EE03U)) {
+    ignition_can = false;
+    gm_ascm_restart_pending = false;
   }
 
   // Rivian R1S/T GEN1 exception

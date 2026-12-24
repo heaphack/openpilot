@@ -131,6 +131,7 @@ class CarInterface(CarInterfaceBase):
       ret.pcmCruise = False  # stock non-adaptive cruise control is kept off
       if 0x320 in fingerprint[CanBus.CHASSIS]:  # AEBCmd
         ret.flags |= GMFlags.ASCM_CONNECTED.value
+        ret.safetyConfigs[0].safetyParam |= GMSafetyFlags.ASCM_CONNECTED.value
       # supports stop and go, but initial engage must (conservatively) be above 18mph
       ret.minEnableSpeed = 18 * CV.MPH_TO_MS
       ret.minSteerSpeed = 7 * CV.MPH_TO_MS

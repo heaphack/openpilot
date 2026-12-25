@@ -269,6 +269,8 @@ class CarInterface(CarInterfaceBase):
         packets.clear()
         # Send inactive commands while it restarts, so that no other ECU misses its messages. It still sends them for 20 ms
         if restart_time is not None and time.monotonic() - restart_time > 0.02:
+          # The ASCM's radar messages are back after 0.7 s, stop before that
+          self.CC.radar_needs_msgs = not self.CP.radarUnavailable and time.monotonic() - restart_time < 0.66
           can_sends = self.apply(structs.CarControl().as_reader())[1]
           # Its other messages repeat every four, counter included, so go on with the last four until it sends them again
           for msg, last_time in last_times.items():
@@ -279,6 +281,5 @@ class CarInterface(CarInterfaceBase):
           can_send(can_sends)
       return new_packets
 
-    self.CC.radar_needs_msgs = not self.CP.radarUnavailable
     disable_ascm_lka_acc(recv_and_control, can_send)
     self.CC.radar_needs_msgs = False

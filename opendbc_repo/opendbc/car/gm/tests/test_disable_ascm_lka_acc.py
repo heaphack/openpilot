@@ -79,7 +79,7 @@ class FakeAscm:
       self.seen |= {msg for msg in MSGS if self.sends(msg)}
 
     ms = round(self.now * 1000)
-    if ms % 20 == 0 and (uptime > 0.74 or uptime < 0.02):
+    if ms % 20 == 0 and (uptime > 0.72 or uptime < 0.02):
       self.send(0x306, bytes(8), CanBus.OBSTACLE)
     counter = ms // 40 % 4
     dats = {0x180: [ms // 100 % 4 << 4], 0x2CB: [counter << 6], 0x2CD: [counter << 6], 0x315: [0, 0, 0, 0, counter],
@@ -273,7 +273,7 @@ class TestAscmConnected(unittest.TestCase):
     # no other ECU misses a message, and the counters go on
     counters = {0x180: lambda dat: dat[0] >> 4, 0x2CB: lambda dat: dat[0] >> 6, 0x315: lambda dat: dat[4],
                 0x2CD: lambda dat: dat[0] >> 6, 0x320: lambda dat: dat[0] >> 5, 0x321: lambda dat: dat[4], 0x325: lambda dat: dat[2] >> 6}
-    max_gaps = {0x180: 0.16, 0x306: 0.05, 0x409: 0.14, 0x40A: 0.14, 0x510: 0.14}
+    max_gaps = {0x180: 0.16, 0x306: 0.11, 0x409: 0.14, 0x40A: 0.14, 0x510: 0.14}
     for bus, addr in [*MSGS, (1, 0x306)]:
       msgs = [(t, msg) for t, msg in car.bus if msg.address == addr and t > 100.]
       gaps = [b - a for (a, _), (b, _) in pairwise([*msgs, (car.now, None)])]
@@ -284,6 +284,10 @@ class TestAscmConnected(unittest.TestCase):
         assert len(jumps) <= ((bus, addr) not in STOPPED_MSGS) and all(t > car.started + 0.6 for t in jumps), (hex(addr), jumps)
       if addr == 0x180:
         assert min(gaps[:-1]) > 0.015
+
+    # the radar faults if openpilot's messages are mixed with the ASCM's
+    ascm_back = min(t for t, msg in car.bus if msg.address == 0x306 and not any(msg.dat) and t > car.started + 0.1)
+    assert all(t < ascm_back for t, msg in car.bus if (msg.src, msg.address) in MSGS_TO_RADAR and any(msg.dat))
 
   def test_stock_aeb(self):
     CI = self.get_interface()

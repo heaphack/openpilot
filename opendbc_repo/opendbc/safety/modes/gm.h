@@ -127,11 +127,18 @@ static bool gm_tx_hook(const CANPacket_t *msg) {
     }
   }
 
-  // DIAGNOSTICS: only the request to restart the ASCM ("\x03\xAE\x03\x02\x00\x00\x00\x00") is allowed
+  // ASCM: openpilot takes over from it in the first seconds. Nothing is sent beside its LKA and ACC: it has to be
+  // restarted first, and can then be told over XCP not to send them again. After that, the relay check looks for them
+  const bool handoff = safety.safety_mode_cnt <= 2U;
   if (msg->addr == 0x24BU) {
-    if (!safety_setup.gm_ascm_connected || (GET_BYTES_64_LE(msg, 0, 8) != 0x000000000203AE03ULL)) {
-      tx = false;
-    }
+    const bool restart = GET_BYTES_64_LE(msg, 0, 8) == 0x000000000203AE03ULL;
+    tx = safety_setup.gm_ascm_connected && (restart || handoff);
+    safety.gm_ascm_restarted = safety.gm_ascm_restarted || (tx && restart);
+  } else if (msg->addr == 0x6F2U) {
+    tx = safety.gm_ascm_restarted && handoff;
+  } else if (safety_setup.gm_ascm_connected && handoff && !safety.gm_ascm_restarted && (msg->addr != 0x409U)) {
+    tx = false;
+  } else {
   }
 
   // BUTTONS: used for resume spamming and cruise cancellation with stock longitudinal
@@ -169,6 +176,8 @@ static safety_config gm_init(uint16_t param) {
     {0x2CB, 0, 8, .check_relay = true},
     {0x370, 0, 6, .check_relay = false},
     {0x24B, 0, 8, .check_relay = false},  // ASCM diagnostics
+    {0x6F2, 0, 8, .check_relay = false},  // ASCM XCP
+    {0x6F2, 2, 8, .check_relay = false},
     {0xA1, 1, 7, .check_relay = false},
     {0x306, 1, 8, .check_relay = false},
     {0x308, 1, 7, .check_relay = false},

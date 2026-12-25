@@ -1,9 +1,10 @@
 import unittest
+from itertools import pairwise
 from unittest.mock import patch
 
 from opendbc.car import Bus, gen_empty_fingerprint, isotp_parallel_query, structs, xcp
 from opendbc.car.can_definitions import CanData
-from opendbc.car.gm import disable_ascm_lka_acc as ascm
+from opendbc.car.gm import disable_ascm_lka_acc as ascm, interface
 from opendbc.car.gm.interface import CarInterface
 from opendbc.car.gm.radar_interface import RADAR_HEADER_MSG
 from opendbc.car.gm.values import CAR, CanBus, GMFlags
@@ -31,6 +32,7 @@ class FakeAscm:
     self.now = 70.
     self.rx: list[CanData] = []  # to be received by openpilot
     self.sent: list[CanData] = []
+    self.bus: list[tuple[float, CanData]] = []  # everything on the car's buses
     self.cruise_state = 0
     self.aeb = lambda t: False
     self.stored = {0x400093E8: 0, 0x400093EC: 0xDC, 0x400093ED: 0xBA}
@@ -41,6 +43,7 @@ class FakeAscm:
     self.sleep(30.)
 
   def start(self):
+    self.last_msgs = {msg for msg in MSGS if self.restarts >= 0 and self.sends(msg)}
     self.started = self.now
     self.restarts += 1
     self.xcp_open = {0: self.fail != "window", 2: False}
@@ -71,11 +74,29 @@ class FakeAscm:
       self.xcp_open[2] = True
     if 0.63 < uptime < 0.632 or 8. < uptime < 8.002:
       self.enable_allowed()
-    self.seen |= {msg for msg in MSGS if self.sends(msg)}
+    if uptime > 0.1:
+      self.seen |= {msg for msg in MSGS if self.sends(msg)}
+
+    ms = round(self.now * 1000)
+    if ms % 20 == 0 and (uptime > 0.74 or uptime < 0.02):
+      self.send(0x306, bytes(8), CanBus.OBSTACLE)
+    counter = ms // 40 % 4
+    dats = {0x180: [ms // 100 % 4 << 4], 0x2CB: [counter << 6], 0x315: [0, 0, 0, 0, counter], 0x320: [8 * self.aeb(self.now - 100.)]}
+    for bus, addr in MSGS:
+      period, offset = (100, 0) if addr == 0x180 else (40, 10 * (bus == CanBus.CHASSIS))
+      if ms % period == offset and self.sends((bus, addr)):
+        self.send(addr, bytes(dats.get(addr, [])).ljust(8, b"\x00"), bus)
+
+  def send(self, addr, dat, bus):
+    self.rx.append(CanData(addr, dat, bus))
+    self.bus.append((self.now, CanData(addr, dat, bus)))
 
   def sends(self, msg):
     addr, bit = MSGS[msg]
-    return self.now - self.started > 0.64 and bool(self.mem[addr] & bit)
+    uptime = self.now - self.started
+    if uptime < (0.02 if msg[0] == CanBus.CHASSIS else 0.01):  # it still sends after its reply
+      return msg in self.last_msgs
+    return uptime > 0.64 and bool(self.mem[addr] & bit)
 
   @property
   def stock(self):
@@ -84,7 +105,6 @@ class FakeAscm:
   def can_recv(self, wait_for_one=False):
     if wait_for_one:
       self.sleep(self.period - 1e-6)
-      self.rx += [CanData(addr, bytes([8 * (addr == 0x320 and self.aeb(self.now - 100.))] + [0] * 7), bus) for bus, addr in MSGS if self.sends((bus, addr))]
       self.rx.append(CanData(0x1C4, bytes([0, self.cruise_state << 5] + [0] * 6), 0))
     msgs, self.rx = self.rx, []
     return [msgs]
@@ -92,6 +112,10 @@ class FakeAscm:
   def can_send(self, msgs):
     for addr, dat, bus in msgs:
       self.sent.append(CanData(addr, dat, bus))
+      self.bus.append((self.now, CanData(addr, dat, bus)))
+      self.rx.append(CanData(addr, dat, bus + 128))
+      if addr not in (0x24B, 0x6F2):
+        continue
       self.step()
       answer = self.diag(dat) if addr == 0x24B else self.xcp(bus, dat)
       if answer is not None:
@@ -129,16 +153,20 @@ class FakeAscm:
         return None
     return [0xFF]
 
-  def run(self, f, *args):
-    with patch.object(ascm, "time", self), patch.object(xcp, "time", self), patch.object(isotp_parallel_query, "time", self):
-      return f(*args, self.can_recv, self.can_send)
+  def monotonic_ns(self):
+    return int(self.now * 1e9)
+
+  def run(self, f):
+    with patch.object(ascm, "time", self), patch.object(xcp, "time", self), patch.object(isotp_parallel_query, "time", self), \
+         patch.object(interface, "time", self):
+      return f(self.can_recv, self.can_send)
 
 
 class TestDisableAscmLkaAcc(unittest.TestCase):
   @parameterized("period", [0.001, 0.005, 0.01, 0.015, 0.02])
   def test_disable(self, period):
     car = FakeAscm(period)
-    assert car.run(ascm.disable_ascm_lka_acc, CAR_FW)
+    assert car.run(ascm.disable_ascm_lka_acc)
     car.sleep(0.1)
     for _ in range(2):
       assert {msg for msg in MSGS if not car.sends(msg)} == STOPPED_MSGS
@@ -152,7 +180,7 @@ class TestDisableAscmLkaAcc(unittest.TestCase):
     # it starts sending 0x315 before, or while, that's stopped
     car = FakeAscm()
     car.xcp_at = xcp_at
-    assert car.run(ascm.disable_ascm_lka_acc, CAR_FW)
+    assert car.run(ascm.disable_ascm_lka_acc)
     car.sleep(0.1)
     for _ in range(2):
       assert {msg for msg in MSGS if not car.sends(msg)} == STOPPED_MSGS
@@ -162,16 +190,16 @@ class TestDisableAscmLkaAcc(unittest.TestCase):
   def test_stock_active(self, cruise_state, aeb):
     car = FakeAscm()
     car.cruise_state, car.aeb = cruise_state, aeb
-    assert not car.run(ascm.disable_ascm_lka_acc, CAR_FW)
-    assert not car.sent
+    assert not car.run(ascm.disable_ascm_lka_acc)
+    assert {msg.address for msg in car.sent} == {0x409}
 
   def test_already_disabled(self):
     # openpilot restarted, and ACC is faulted because nothing sent the ASCM's messages in the meantime
     car = FakeAscm()
-    assert car.run(ascm.disable_ascm_lka_acc, CAR_FW)
+    assert car.run(ascm.disable_ascm_lka_acc)
     car.sleep(10.)
     car.cruise_state = 3
-    assert car.run(ascm.disable_ascm_lka_acc, CAR_FW)
+    assert car.run(ascm.disable_ascm_lka_acc)
     car.sleep(0.1)
     assert {msg for msg in MSGS if not car.sends(msg)} == STOPPED_MSGS
 
@@ -180,14 +208,14 @@ class TestDisableAscmLkaAcc(unittest.TestCase):
     # XCP during a start would now reach the boot loader
     car = FakeAscm()
     car.stored[addr] = 0xA5
-    assert not car.run(ascm.disable_ascm_lka_acc, CAR_FW)
-    assert car.restarts == 0 and all(msg.address == 0x24B for msg in car.sent)
+    assert not car.run(ascm.disable_ascm_lka_acc)
+    assert car.restarts == 0 and not any(msg.address == 0x6F2 for msg in car.sent)
 
   @parameterized("fail", ["window", "second processor", 0x40002818, 0x400093E8, 0x40009B38, 0x400068A0, 0x4000953C])
   def test_failed(self, fail):
     car = FakeAscm()
     car.fail = fail
-    assert not car.run(ascm.disable_ascm_lka_acc, CAR_FW)
+    assert not car.run(ascm.disable_ascm_lka_acc)
     car.sleep(1.)
     assert car.restarts == 2 and car.stock
 
@@ -195,35 +223,61 @@ class TestDisableAscmLkaAcc(unittest.TestCase):
     car = FakeAscm()
     car.fail = "window"
     car.aeb = lambda t: t > 1.5
-    assert not car.run(ascm.disable_ascm_lka_acc, CAR_FW)
+    assert not car.run(ascm.disable_ascm_lka_acc)
     assert car.restarts == 1
 
 
 class TestAscmConnected(unittest.TestCase):
-  def get_interface(self, connected=True):
+  def get_interface(self, connected=True, car_fw=CAR_FW):
     fingerprint = gen_empty_fingerprint()
     fingerprint[CanBus.OBSTACLE][RADAR_HEADER_MSG] = 8
     if connected:
       fingerprint[CanBus.CHASSIS][0x320] = 6
-    return CarInterface(CarInterface.get_params(CAR.CHEVROLET_VOLT, fingerprint, [], alpha_long=False, is_release=False, docs=False))
+    return CarInterface(CarInterface.get_params(CAR.CHEVROLET_VOLT, fingerprint, car_fw, alpha_long=False, is_release=False, docs=False))
 
-  @parameterized("connected, car_fw, restarts", [(True, CAR_FW, 1), (True, UNKNOWN_FW, 0), (True, [], 0), (False, CAR_FW, 0)])
-  def test_connected(self, connected, car_fw, restarts):
+  @parameterized("car_fw, dashcam", [(CAR_FW, False), (UNKNOWN_FW, True), ([], True)])
+  def test_software(self, car_fw, dashcam):
+    assert self.get_interface(car_fw=car_fw).CP.dashcamOnly == dashcam
+    assert not self.get_interface(connected=False, car_fw=car_fw).CP.dashcamOnly
+
+  @parameterized("connected", [True, False])
+  def test_connected(self, connected):
     CI = self.get_interface(connected)
     assert bool(CI.CP.flags & GMFlags.ASCM_CONNECTED) == connected
 
-    CI.CP.carFw = car_fw
     car = FakeAscm()
-    car.run(CI.init, CI.CP)
-    assert car.restarts == restarts and bool(car.sent) == bool(restarts)
+    car.run(CI.handoff)
+    assert car.restarts == connected and bool(car.sent) == connected
 
     # a connected one feeds the radar
     sent = set()
     for i in range(100):
-      CI.update([(i * int(1e7), [])])
-      _, can_sends = CI.apply(structs.CarControl().as_reader(), i * int(1e7))
+      now_nanos = car.monotonic_ns() + i * int(1e7)
+      CI.update([(now_nanos, [])])
+      _, can_sends = CI.apply(structs.CarControl().as_reader(), now_nanos)
       sent |= {(bus, addr) for addr, _, bus in can_sends}
     assert sent == STOPPED_MSGS | (set() if connected else MSGS_TO_RADAR)
+
+  @parameterized("delay", [0.007 * i for i in range(30)])
+  def test_handoff(self, delay):
+    CI = self.get_interface()
+    car = FakeAscm()
+    car.sleep(delay)
+    car.run(CI.handoff)
+
+    sent = {(msg.src, msg.address) for msg in car.sent}
+    assert sent == STOPPED_MSGS - {(0, 0x40A)} | MSGS_TO_RADAR | {(0, 0x24B), (0, 0x6F2), (2, 0x6F2)}
+
+    # no other ECU misses a message, and the counters go on
+    counters = {0x180: lambda dat: dat[0] >> 4, 0x2CB: lambda dat: dat[0] >> 6, 0x315: lambda dat: dat[4]}
+    for addr, max_gap in ((0x180, 0.16), (0x2CB, 0.08), (0x370, 0.08), (0x315, 0.08), (0x306, 0.05)):
+      msgs = [(t, msg.dat) for t, msg in car.bus if msg.address == addr and t > 100.]
+      gaps = [b - a for (a, _), (b, _) in pairwise([*msgs, (car.now, b"")])]
+      assert max(gaps) < max_gap, (hex(addr), max(gaps))
+      if addr in counters:
+        assert {(counters[addr](b) - counters[addr](a)) % 4 for (_, a), (_, b) in pairwise(msgs)} == {1}
+      if addr == 0x180:
+        assert min(gaps[:-1]) > 0.015
 
   def test_stock_aeb(self):
     CI = self.get_interface()
@@ -242,8 +296,7 @@ class TestAscmConnected(unittest.TestCase):
     CI = self.get_interface(connected)
     car = FakeAscm()
     if connected:
-      CI.CP.carFw = CAR_FW
-      car.run(CI.init, CI.CP)
+      car.run(CI.handoff)
       car.sleep(1.)
       assert not car.stock
 

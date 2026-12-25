@@ -232,6 +232,7 @@ class Car:
       self.CI.init(self.CP, *self.can_callbacks)
       # signal pandad to switch to car safety mode
       self.params.put_bool("ControlsReady", True)
+      self.CI.handoff(*self.can_callbacks)
 
     if self.sm.all_alive(['carControl']):
       # send car controls over can

@@ -2,7 +2,8 @@
 Stops the messages openpilot replaces in a stock ASCM, so the ASCM can stay connected and keep doing AEB.
 
 It has a transmit enable bit for each message in RAM, which can be written over XCP. XCP is normally shut, but the ASCM
-answers it for 150 ms after a start, so it is restarted first. Nothing is stored: any restart makes it stock again.
+answers it for 150 ms after a start, so it is restarted first. openpilot already sends its own messages during that.
+Nothing is stored: any restart makes it stock again.
 """
 import contextlib
 import time
@@ -11,7 +12,6 @@ from opendbc.car.can_definitions import CanData, CanRecvCallable, CanSendCallabl
 from opendbc.car.carlog import carlog
 from opendbc.car.gm.values import GM_RX_OFFSET, AccState, CanBus
 from opendbc.car.isotp_parallel_query import IsoTpParallelQuery
-from opendbc.car.structs import CarParams
 from opendbc.car.xcp import CommandTimeoutError, XcpClient
 
 ASCM_ADDR = 0x24b
@@ -37,9 +37,18 @@ class PandaAdapter:
     self._can_send([CanData(addr, dat, bus)])
 
 
-def stock_active(can_recv: CanRecvCallable) -> bool:
-  """Watches for stock ACC or AEB for 1 s. AEBCmd goes inactive for 0.3 s between the braking phases of one event"""
-  end = time.monotonic() + 1.
+def wait_for_panda(can_recv: CanRecvCallable, can_send: CanSendCallable) -> bool:
+  """Until it lets openpilot's messages out. This one is the same as the ASCM's"""
+  for _ in range(50):
+    can_send([CanData(0x409, bytes(7), CanBus.POWERTRAIN)])
+    if any((msg.address, msg.src) == (0x409, 128) for packet in can_recv(wait_for_one=True) for msg in packet):
+      return True
+  return False
+
+
+def stock_active(can_recv: CanRecvCallable, seconds: float) -> bool:
+  """Watches for stock ACC or AEB. AEBCmd goes inactive for 0.3 s between the braking phases of one event"""
+  end = time.monotonic() + seconds
   while time.monotonic() < end:
     for addr, dat, bus in (msg for packet in can_recv(wait_for_one=True) for msg in packet):
       if (bus, addr) == (CanBus.CHASSIS, 0x320) and dat[0] & 0x08:  # AEBCmdActive
@@ -72,7 +81,7 @@ def clear_bits(xcp: XcpClient, addr: int, bits: bytes) -> None:
     write(xcp, addr, bytes(d & ~b for d, b in zip(dat, bits, strict=True)))
 
 
-def disable_ascm_lka_acc(car_fw: list[CarParams.CarFw], can_recv: CanRecvCallable, can_send: CanSendCallable) -> bool:
+def disable_ascm_lka_acc(can_recv: CanRecvCallable, can_send: CanSendCallable) -> bool:
   def query(request: bytes, response: bytes) -> bytes | None:
     q = IsoTpParallelQuery(can_send, can_recv, CanBus.POWERTRAIN, [ASCM_ADDR], [request], [response], response_offset=GM_RX_OFFSET)
     return next(iter(q.get_data(0.3).values()), None)
@@ -84,11 +93,11 @@ def disable_ascm_lka_acc(car_fw: list[CarParams.CarFw], can_recv: CanRecvCallabl
   mpu1 = XcpClient(panda, 0x6F2, 0x6F3, CanBus.POWERTRAIN, timeout=0.05)
   mpu2 = XcpClient(panda, 0x6F2, 0x6F3, CanBus.CHASSIS, timeout=0.05)
 
-  if not ASCM_FW <= {fw.fwVersion for fw in car_fw if fw.address == ASCM_ADDR}:
-    carlog.error("ascm LKA and ACC not disabled: unknown software")
+  if not wait_for_panda(can_recv, can_send):
+    carlog.error("ascm LKA and ACC not disabled: blocked by panda")
     return False
 
-  if stock_active(can_recv):
+  if stock_active(can_recv, 0.5):
     carlog.error("ascm LKA and ACC not disabled: stock ACC or AEB is active")
     return False
 
@@ -120,10 +129,15 @@ def disable_ascm_lka_acc(car_fw: list[CarParams.CarFw], can_recv: CanRecvCallabl
         xcp.timeout = 0.005  # it's shut before it can answer
         xcp.download(b'\x00')
 
+    # openpilot fills in until it's back
+    end = time.monotonic() + 1.
+    while time.monotonic() < end and not any((addr, bus) == (0x306, CanBus.OBSTACLE) for addr, _, bus in panda.can_recv()):
+      pass
+
     carlog.warning("ascm LKA and ACC disabled")
     return True
   except Exception:
     carlog.exception("ascm LKA and ACC not disabled, making it stock again")
-    if not stock_active(can_recv):  # also gives it time to start
+    if not stock_active(can_recv, 1.):  # also gives it time to start
       restart()
     return False

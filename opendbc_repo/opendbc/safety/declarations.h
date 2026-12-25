@@ -322,6 +322,8 @@ typedef struct {
 
   RxStatus rx_status[MAX_RX_CHECKS];  // dynamic state of current_safety_config.rx_checks
 
+  bool gm_ascm_restarted;
+
   uint32_t honda_brake;
   bool honda_brake_switch_prev;
   bool honda_fwd_brake;

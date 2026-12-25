@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 from math import fabs, exp
+import time
 import numpy as np
 
 from opendbc.car import get_safety_config, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.gm.carcontroller import CarController
 from opendbc.car.gm.carstate import CarState
-from opendbc.car.gm.disable_ascm_lka_acc import disable_ascm_lka_acc
+from opendbc.car.gm.disable_ascm_lka_acc import ASCM_ADDR, ASCM_FW, disable_ascm_lka_acc
 from opendbc.car.gm.radar_interface import RadarInterface, RADAR_HEADER_MSG, CAMERA_DATA_HEADER_MSG
-from opendbc.car.gm.values import CAR, CarControllerParams, EV_CAR, CAMERA_ACC_CAR, SDGM_CAR, ALT_ACCS, CanBus, GMFlags, GMSafetyFlags
+from opendbc.car.gm.values import CAR, CarControllerParams, EV_CAR, CAMERA_ACC_CAR, SDGM_CAR, ALT_ACCS, GM_RX_OFFSET, CanBus, GMFlags, GMSafetyFlags
 from opendbc.car.interfaces import CarInterfaceBase, TorqueFromLateralAccelCallbackType, LateralAccelFromTorqueCallbackType
 
 TransmissionType = structs.CarParams.TransmissionType
@@ -143,7 +144,8 @@ class CarInterface(CarInterfaceBase):
     # These cars likely still work fine. Once a user confirms each car works and a test route is
     # added to opendbc/car/tests/routes.py, we can remove it from this list.
     ret.dashcamOnly = candidate in {CAR.CADILLAC_ATS, CAR.HOLDEN_ASTRA, CAR.CHEVROLET_MALIBU, CAR.BUICK_REGAL} or \
-                      (ret.networkLocation == NetworkLocation.gateway and ret.radarUnavailable)
+                      (ret.networkLocation == NetworkLocation.gateway and ret.radarUnavailable) or \
+                      (bool(ret.flags & GMFlags.ASCM_CONNECTED) and not ASCM_FW <= {fw.fwVersion for fw in car_fw if fw.address == ASCM_ADDR})
 
     # Start with a baseline tuning for all GM vehicles. Override tuning as needed in each model section below.
     ret.lateralTuning.pid.kiBP, ret.lateralTuning.pid.kpBP = [[0.], [0.]]
@@ -224,7 +226,36 @@ class CarInterface(CarInterfaceBase):
 
     return ret
 
-  @staticmethod
-  def init(CP, can_recv, can_send):
-    if CP.flags & GMFlags.ASCM_CONNECTED:
-      disable_ascm_lka_acc(CP.carFw, can_recv, can_send)
+  def handoff(self, can_recv, can_send):
+    if not self.CP.flags & GMFlags.ASCM_CONNECTED:
+      return
+
+    packets = []
+    restart_time = None
+
+    def recv_and_control(wait_for_one=False):
+      nonlocal restart_time
+      new_packets = can_recv(wait_for_one)
+      packets.extend((time.monotonic_ns(), packet) for packet in new_packets)
+
+      for msg in (msg for packet in new_packets for msg in packet if msg.src == CanBus.POWERTRAIN):
+        # Go on from the ASCM's last counters
+        if msg.address == 0x180:
+          self.CS.pt_lka_steering_cmd_counter = (msg.dat[0] >> 4) & 0x3
+        elif msg.address == 0x2CB:
+          self.CC.frame = 4 * ((msg.dat[0] >> 6) + 1)
+          self.CC.last_steer_frame = self.CC.frame - 8  # the EPS faults if the first one is too close to the ASCM's last one
+        elif msg.address == ASCM_ADDR + GM_RX_OFFSET and msg.dat[:3] == b"\x02\xee\x03":
+          restart_time = time.monotonic()
+
+      if wait_for_one:
+        self.update(packets)
+        packets.clear()
+        # Send inactive commands while it restarts, so that no other ECU misses its messages. It still sends them for 20 ms
+        if restart_time is not None and time.monotonic() - restart_time > 0.02:
+          can_send(self.apply(structs.CarControl().as_reader())[1])
+      return new_packets
+
+    self.CC.radar_needs_msgs = not self.CP.radarUnavailable
+    disable_ascm_lka_acc(recv_and_control, can_send)
+    self.CC.radar_needs_msgs = False

@@ -175,6 +175,9 @@ class CarInterfaceBase(ABC):
   def init(CP: structs.CarParams, can_recv: CanRecvCallable, can_send: CanSendCallable):
     """Used to disable longitudinal ECUs as needed"""
 
+  def handoff(self, can_recv: CanRecvCallable, can_send: CanSendCallable):
+    """Used to take over from stock ECUs that other ECUs can't be without. Runs as panda switches to the car's safety mode"""
+
   @staticmethod
   def deinit(CP: structs.CarParams, can_recv: CanRecvCallable, can_send: CanSendCallable):
     """Used to re-enable longitudinal ECUs as needed"""

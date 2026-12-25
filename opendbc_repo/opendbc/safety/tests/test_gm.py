@@ -153,7 +153,7 @@ class TestGmEVSafetyBase(TestGmSafetyBase):
 
 
 class TestGmAscmSafety(GmLongitudinalBase, TestGmSafetyBase):
-  TX_MSGS = [[0x180, 0], [0x409, 0], [0x40A, 0], [0x2CB, 0], [0x370, 0], [0x24B, 0],  # pt bus
+  TX_MSGS = [[0x180, 0], [0x409, 0], [0x40A, 0], [0x2CB, 0], [0x370, 0], [0x24B, 0], [0x6F2, 0], [0x6F2, 2],  # pt bus
              [0xA1, 1], [0x306, 1], [0x308, 1], [0x310, 1],  # obs bus
              [0x315, 2]]  # ch bus
   FWD_BLACKLISTED_ADDRS: dict[int, list[int]] = {}
@@ -169,18 +169,44 @@ class TestGmAscmSafety(GmLongitudinalBase, TestGmSafetyBase):
   def SAFETY_PARAM(self):
     return self.EXTRA_SAFETY_PARAM
 
-  def test_ascm_diagnostics(self):
-    # only the request to restart it, and only if it's connected
-    restart = b"\x03\xae\x03\x02\x00\x00\x00\x00"
-    self.assertFalse(self._tx(common.make_msg(0, 0x24B, dat=restart)))
+  def test_ascm_handoff(self):
+    restart, read, xcp = b"\x03\xae\x03\x02\x00\x00\x00\x00", b"\x02\x1a\x40\x00\x00\x00\x00\x00", b"\xff" + bytes(7)
+    idle = [self._torque_cmd_msg(0, steer_req=0), self._send_brake_msg(0), self._send_gas_msg(self.INACTIVE_GAS)]
 
+    def allowed():
+      return (self._tx(common.make_msg(0, 0x24B, dat=read)), self._tx(common.make_msg(0, 0x6F2, dat=xcp)),
+              self._tx(common.make_msg(2, 0x6F2, dat=xcp)), all(self._tx(msg) for msg in idle), any(self._tx(msg) for msg in idle))
+
+    # not connected
+    self.assertFalse(self._tx(common.make_msg(0, 0x24B, dat=restart)))
+    self.assertEqual(allowed(), (False, False, False, True, True))
+
+    # nothing beside its messages, until it's restarted
     self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM | GMSafetyFlags.ASCM_CONNECTED)
+    self.assertEqual(allowed(), (True, False, False, False, False))
     self.assertTrue(self._tx(common.make_msg(0, 0x24B, dat=restart)))
-    for i in range(8):
-      for bit in range(8):
-        dat = bytearray(restart)
-        dat[i] ^= 1 << bit
-        self.assertFalse(self._tx(common.make_msg(0, 0x24B, dat=bytes(dat))))
+    self.assertEqual(allowed(), (True, True, True, True, True))
+
+    # only the restart after the first seconds
+    for _ in range(3):
+      self.safety.safety_tick()
+    self.assertEqual(allowed(), (False, False, False, True, True))
+    self.assertTrue(self._tx(common.make_msg(0, 0x24B, dat=restart)))
+    self.assertEqual(allowed(), (False, False, False, True, True))
+    for i in range(64):
+      dat = (int.from_bytes(restart, "big") ^ 1 << i).to_bytes(8, "big")
+      self.assertFalse(self._tx(common.make_msg(0, 0x24B, dat=dat)))
+
+    # it was already restarted if panda's safety mode is set again during a drive
+    self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM | GMSafetyFlags.ASCM_CONNECTED)
+    for sending in (False, True):
+      for _ in range(3):
+        self.assertEqual(allowed()[3:], (False, False))
+        self.safety.safety_tick()
+        if sending:
+          self._rx(common.make_msg(0, 0x180, 4))
+      self.assertEqual(allowed()[3:], (not sending, not sending))
+      self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM | GMSafetyFlags.ASCM_CONNECTED)
 
 
 class TestGmAscmEVSafety(TestGmAscmSafety, TestGmEVSafetyBase):

@@ -155,7 +155,8 @@ class TestGmEVSafetyBase(TestGmSafetyBase):
 class TestGmAscmSafety(GmLongitudinalBase, TestGmSafetyBase):
   TX_MSGS = [[0x180, 0], [0x409, 0], [0x40A, 0], [0x2CB, 0], [0x370, 0], [0x24B, 0], [0x6F2, 0], [0x6F2, 2],  # pt bus
              [0xA1, 1], [0x306, 1], [0x308, 1], [0x310, 1],  # obs bus
-             [0x315, 2]]  # ch bus
+             [0x315, 2],  # ch bus
+             [0x2CD, 0], [0x365, 0], [0x510, 0], [0x320, 2], [0x321, 2], [0x325, 2]]  # ASCM handoff
   FWD_BLACKLISTED_ADDRS: dict[int, list[int]] = {}
   RELAY_MALFUNCTION_ADDRS = {0: (0x180, 0x2CB)}  # ASCMLKASteeringCmd, ASCMGasRegenCmd
   FWD_BUS_LOOKUP: dict[int, int] = {}
@@ -207,6 +208,57 @@ class TestGmAscmSafety(GmLongitudinalBase, TestGmSafetyBase):
           self._rx(common.make_msg(0, 0x180, 4))
       self.assertEqual(allowed()[3:], (not sending, not sending))
       self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM | GMSafetyFlags.ASCM_CONNECTED)
+
+  def test_ascm_handoff_msgs(self):
+    # inactive as recorded, and active
+    msgs = {
+      (0x320, 2): (("000000000000", "20000000ffff", "40000000fffe", "60000000fffd"), ("2d0080007fff", "29009ed4612b", "2000ace0531f")),
+      (0x321, 2): (("1000f00000", "1000efff01", "1000effe02", "1000effd03"), ("9f9c606400", "a000600000")),
+      (0x325, 2): (("0000000000000000", "000040000001ffff", "000080000001fffe", "0000c0000001fffd"), ("0100000000000000", "0000200000000000")),
+      (0x2CD, 0): (("002c03d3fd", "402c03d3fc", "802e00d1fe", "c02a3bd5c2"), ("00aabe5542",)),
+      (0x365, 0): (("80423000",), ()),
+      (0x510, 0): (("00000000", "00011314"), ()),
+    }
+
+    def tx(active):
+      return {self._tx(common.make_msg(bus, addr, dat=bytes.fromhex(dat))) for (addr, bus), dats in msgs.items() for dat in dats[active]}
+
+    restart = common.make_msg(0, 0x24B, dat=b"\x03\xae\x03\x02\x00\x00\x00\x00")
+    for connected in (False, True):
+      self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM | GMSafetyFlags.ASCM_CONNECTED * connected)
+      self.safety.set_timer(int(1e6))
+      self.assertEqual(tx(False) | tx(True), {False})
+      self.assertEqual(self._tx(restart), connected)
+      self.assertEqual((tx(False), tx(True)), ({connected}, {False}))
+
+    # no AEBCmd beside the ASCM's, which come every 40 ms
+    aeb_cmd = common.make_msg(2, 0x320, dat=bytes(6))
+    for ms in range(1000, 1600):
+      self.safety.set_timer(ms * 1000)
+      if ms % 40 == 0 and ms < 1500:
+        self._rx(aeb_cmd)
+      self.assertEqual(self._tx(aeb_cmd), ms > 1480 + 50)
+
+    # only in the first seconds
+    for _ in range(3):
+      self.assertEqual(tx(False), {True})
+      self.safety.safety_tick()
+    self.assertEqual(tx(False) | tx(True), {False})
+
+  def test_ascm_connected_rx(self):
+    # controls are only allowed while the ASCM sends AEBCmd
+    for connected in (False, True):
+      self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM | GMSafetyFlags.ASCM_CONNECTED * connected)
+      rx_checks = [m for _, m, _ in self._rx_check_builders()]
+      self.assertEqual((0x320, 2) in {(m.addr, m.bus) for m in rx_checks}, connected)
+      for sending in (True, False):
+        self.safety.set_timer(int(1e6) if sending else int(3e6))
+        for m in rx_checks:
+          if sending or m.addr != 0x320:
+            self._rx(common.make_msg(m.bus, m.addr, m.len))
+        self.safety.set_controls_allowed(True)
+        self.safety.safety_tick()
+        self.assertEqual(self.safety.get_controls_allowed(), sending or not connected)
 
 
 class TestGmAscmEVSafety(TestGmAscmSafety, TestGmEVSafetyBase):

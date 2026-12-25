@@ -14,6 +14,13 @@
     {.msg = {{0x1C4, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
     {.msg = {{0xC9, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
 
+#define GM_EV_RX_CHECKS \
+    {.msg = {{0xBD, 0, 7, 40U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+
+// AEBCmd
+#define GM_ASCM_CONNECTED_RX_CHECKS \
+    {.msg = {{0x320, 2, 6, 25U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+
 #define GM_BTN_RESUME 2U
 #define GM_BTN_SET 3U
 #define GM_BTN_CANCEL 6U
@@ -71,6 +78,10 @@ static void gm_rx_hook(const CANPacket_t *msg) {
       bool cruise_engaged = (msg->data[1] >> 5) != 0U;
       pcm_cruise_check(cruise_engaged);
     }
+  }
+
+  if (msg_matches(msg, 0x320U, 2U)) {
+    safety.gm_ts_aeb_cmd_last = safety_ts;
   }
 
   if (msg_matches(msg, 0xBDU, 0U)) {
@@ -134,8 +145,22 @@ static bool gm_tx_hook(const CANPacket_t *msg) {
     const bool restart = GET_BYTES_64_LE(msg, 0, 8) == 0x000000000203AE03ULL;
     tx = safety_setup.gm_ascm_connected && (restart || handoff);
     safety.gm_ascm_restarted = safety.gm_ascm_restarted || (tx && restart);
-  } else if (msg->addr == 0x6F2U) {
+  } else if ((msg->addr == 0x6F2U) || (msg->addr == 0x365U) || (msg->addr == 0x510U)) {
     tx = safety.gm_ascm_restarted && handoff;
+  } else if ((msg->addr == 0x320U) || (msg->addr == 0x321U) || (msg->addr == 0x325U) || (msg->addr == 0x2CDU)) {
+    // Its AEB messages, which openpilot repeats until it's back: only inactive ones, and no AEBCmd beside its own
+    const uint32_t cmd = GET_BYTES_BE(msg, 0, 4);
+    bool inactive = false;
+    if (msg->addr == 0x320U) {
+      inactive = ((cmd & 0x9FFFFFFFU) == 0U) && (safety_get_ts_elapsed(safety_ts, safety.gm_ts_aeb_cmd_last) > 50000U);
+    } else if (msg->addr == 0x321U) {
+      inactive = (cmd >> 16) == 0x1000U;  // as EBCMFrictionBrakeCmd
+    } else if (msg->addr == 0x325U) {
+      inactive = (cmd & 0xFFFF3FFFU) == 0U;
+    } else {
+      inactive = !GET_BIT(msg, 15U);  // torque request
+    }
+    tx = safety.gm_ascm_restarted && handoff && inactive;
   } else if (safety_setup.gm_ascm_connected && handoff && !safety.gm_ascm_restarted && (msg->addr != 0x409U)) {
     tx = false;
   } else {
@@ -183,6 +208,13 @@ static safety_config gm_init(uint16_t param) {
     {0x308, 1, 7, .check_relay = false},
     {0x310, 1, 2, .check_relay = false},
     {0x315, 2, 5, .check_relay = false},
+    // the rest of the ASCM's messages, while it restarts
+    {0x2CD, 0, 5, .check_relay = false},
+    {0x365, 0, 4, .check_relay = false},
+    {0x510, 0, 4, .check_relay = false},
+    {0x320, 2, 6, .check_relay = false},
+    {0x321, 2, 5, .check_relay = false},
+    {0x325, 2, 8, .check_relay = false},
   };
 
   static const LongitudinalLimits GM_CAM_LONG_LIMITS = {
@@ -209,7 +241,18 @@ static safety_config gm_init(uint16_t param) {
 
   static const RxCheck gm_ev_rx_checks[] = {
     GM_COMMON_RX_CHECKS
-    {.msg = {{0xBD, 0, 7, 40U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    GM_EV_RX_CHECKS
+  };
+
+  static const RxCheck gm_ascm_connected_rx_checks[] = {
+    GM_COMMON_RX_CHECKS
+    GM_ASCM_CONNECTED_RX_CHECKS
+  };
+
+  static const RxCheck gm_ascm_connected_ev_rx_checks[] = {
+    GM_COMMON_RX_CHECKS
+    GM_EV_RX_CHECKS
+    GM_ASCM_CONNECTED_RX_CHECKS
   };
 
   static const CanMsg GM_CAM_TX_MSGS[] = {
@@ -247,6 +290,14 @@ static safety_config gm_init(uint16_t param) {
   const bool gm_ev = GET_FLAG(param, GM_PARAM_EV);
   if (gm_ev) {
     SET_RX_CHECKS(gm_ev_rx_checks, ret);
+  }
+
+  if ((safety_setup.gm_hw == GM_ASCM) && safety_setup.gm_ascm_connected) {
+    if (gm_ev) {
+      SET_RX_CHECKS(gm_ascm_connected_ev_rx_checks, ret);
+    } else {
+      SET_RX_CHECKS(gm_ascm_connected_rx_checks, ret);
+    }
   }
 
   // ASCM does not forward any messages

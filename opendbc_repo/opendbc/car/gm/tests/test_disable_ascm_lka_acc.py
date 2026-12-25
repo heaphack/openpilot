@@ -17,6 +17,7 @@ MSGS = {
   (0, 0x2CD): (0x40009B2E, 0x02), (0, 0x365): (0x40009B2D, 0x80), (0, 0x510): (0x40009B2C, 0x02),
   (2, 0x320): (0x4000689C, 0x08), (2, 0x321): (0x4000689C, 0x04), (2, 0x325): (0x4000689C, 0x02),
 }
+LENGTHS = {0x180: 4, 0x2CB: 8, 0x370: 6, 0x409: 7, 0x40A: 7, 0x315: 5, 0x2CD: 5, 0x365: 4, 0x510: 4, 0x320: 6, 0x321: 5, 0x325: 8}
 STOPPED_MSGS = {(0, 0x180), (0, 0x2CB), (0, 0x370), (0, 0x409), (0, 0x40A), (2, 0x315)}
 # The byte of the allowed messages for each byte of the enabled ones, and its stock value
 ALLOWED = {0x40009B2C: (0x40009B38, 0x0F), 0x40009B2D: (0x40009B39, 0xC0), 0x40009B2E: (0x40009B3A, 0x0E), 0x4000689C: (0x400068A0, 0x1F)}
@@ -81,11 +82,12 @@ class FakeAscm:
     if ms % 20 == 0 and (uptime > 0.74 or uptime < 0.02):
       self.send(0x306, bytes(8), CanBus.OBSTACLE)
     counter = ms // 40 % 4
-    dats = {0x180: [ms // 100 % 4 << 4], 0x2CB: [counter << 6], 0x315: [0, 0, 0, 0, counter], 0x320: [8 * self.aeb(self.now - 100.)]}
+    dats = {0x180: [ms // 100 % 4 << 4], 0x2CB: [counter << 6], 0x2CD: [counter << 6], 0x315: [0, 0, 0, 0, counter],
+            0x320: [counter << 5 | 8 * self.aeb(self.now - 100.)], 0x321: [0x10, 0, 0, 0, counter], 0x325: [0, 0, counter << 6]}
     for bus, addr in MSGS:
-      period, offset = (100, 0) if addr == 0x180 else (40, 10 * (bus == CanBus.CHASSIS))
+      period, offset = (100, 0) if addr in (0x180, 0x409, 0x40A, 0x510) else (40, 10 * (bus == CanBus.CHASSIS))
       if ms % period == offset and self.sends((bus, addr)):
-        self.send(addr, bytes(dats.get(addr, [])).ljust(8, b"\x00"), bus)
+        self.send(addr, bytes(dats.get(addr, [])).ljust(LENGTHS[addr], b"\x00"), bus)
 
   def send(self, addr, dat, bus):
     self.rx.append(CanData(addr, dat, bus))
@@ -266,16 +268,20 @@ class TestAscmConnected(unittest.TestCase):
     car.run(CI.handoff)
 
     sent = {(msg.src, msg.address) for msg in car.sent}
-    assert sent == STOPPED_MSGS - {(0, 0x40A)} | MSGS_TO_RADAR | {(0, 0x24B), (0, 0x6F2), (2, 0x6F2)}
+    assert sent == set(MSGS) | MSGS_TO_RADAR | {(0, 0x24B), (0, 0x6F2), (2, 0x6F2)}
 
     # no other ECU misses a message, and the counters go on
-    counters = {0x180: lambda dat: dat[0] >> 4, 0x2CB: lambda dat: dat[0] >> 6, 0x315: lambda dat: dat[4]}
-    for addr, max_gap in ((0x180, 0.16), (0x2CB, 0.08), (0x370, 0.08), (0x315, 0.08), (0x306, 0.05)):
-      msgs = [(t, msg.dat) for t, msg in car.bus if msg.address == addr and t > 100.]
-      gaps = [b - a for (a, _), (b, _) in pairwise([*msgs, (car.now, b"")])]
-      assert max(gaps) < max_gap, (hex(addr), max(gaps))
+    counters = {0x180: lambda dat: dat[0] >> 4, 0x2CB: lambda dat: dat[0] >> 6, 0x315: lambda dat: dat[4],
+                0x2CD: lambda dat: dat[0] >> 6, 0x320: lambda dat: dat[0] >> 5, 0x321: lambda dat: dat[4], 0x325: lambda dat: dat[2] >> 6}
+    max_gaps = {0x180: 0.16, 0x306: 0.05, 0x409: 0.14, 0x40A: 0.14, 0x510: 0.14}
+    for bus, addr in [*MSGS, (1, 0x306)]:
+      msgs = [(t, msg) for t, msg in car.bus if msg.address == addr and t > 100.]
+      gaps = [b - a for (a, _), (b, _) in pairwise([*msgs, (car.now, None)])]
+      assert max(gaps) < max_gaps.get(addr, 0.08), (hex(addr), max(gaps))
       if addr in counters:
-        assert {(counters[addr](b) - counters[addr](a)) % 4 for (_, a), (_, b) in pairwise(msgs)} == {1}
+        # the ASCM's own counters start again
+        jumps = [t for (_, a), (t, b) in pairwise(msgs) if (counters[addr](b.dat) - counters[addr](a.dat)) % 4 != 1]
+        assert len(jumps) <= ((bus, addr) not in STOPPED_MSGS) and all(t > car.started + 0.6 for t in jumps), (hex(addr), jumps)
       if addr == 0x180:
         assert min(gaps[:-1]) > 0.015
 

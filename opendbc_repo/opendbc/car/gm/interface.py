@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from collections import deque
 from math import fabs, exp
 import time
 import numpy as np
@@ -19,6 +20,13 @@ NON_LINEAR_TORQUE_PARAMS = {
   CAR.CHEVROLET_BOLT_EUV: [2.6531724862969748, 1.0, 0.1919764879840985, 0.009054123646805178],
   CAR.GMC_ACADIA: [4.78003305, 1.0, 0.3122, 0.05591772],
   CAR.CHEVROLET_SILVERADO: [3.29974374, 1.0, 0.25571356, 0.0465122]
+}
+
+# The ASCM's messages openpilot repeats while it restarts, and how often it sends them
+ASCM_MSGS = {
+  (0x2CD, CanBus.POWERTRAIN): 0.04, (0x365, CanBus.POWERTRAIN): 0.04, (0x510, CanBus.POWERTRAIN): 0.1,
+  (0x409, CanBus.POWERTRAIN): 0.1, (0x40A, CanBus.POWERTRAIN): 0.1,
+  (0x320, CanBus.CHASSIS): 0.04, (0x321, CanBus.CHASSIS): 0.04, (0x325, CanBus.CHASSIS): 0.04,
 }
 
 
@@ -232,15 +240,23 @@ class CarInterface(CarInterfaceBase):
 
     packets = []
     restart_time = None
+    ascm_msgs = {msg: deque(maxlen=4) for msg in ASCM_MSGS}
+    last_times = {}
 
     def recv_and_control(wait_for_one=False):
       nonlocal restart_time
       new_packets = can_recv(wait_for_one)
       packets.extend((time.monotonic_ns(), packet) for packet in new_packets)
 
-      for msg in (msg for packet in new_packets for msg in packet if msg.src == CanBus.POWERTRAIN):
+      for msg in (msg for packet in new_packets for msg in packet):
+        if (msg.address, msg.src) in ASCM_MSGS:
+          ascm_msgs[msg.address, msg.src].append(msg)
+          last_times[msg.address, msg.src] = time.monotonic()
+
         # Go on from the ASCM's last counters
-        if msg.address == 0x180:
+        if msg.src != CanBus.POWERTRAIN:
+          continue
+        elif msg.address == 0x180:
           self.CS.pt_lka_steering_cmd_counter = (msg.dat[0] >> 4) & 0x3
         elif msg.address == 0x2CB:
           self.CC.frame = 4 * ((msg.dat[0] >> 6) + 1)
@@ -253,7 +269,14 @@ class CarInterface(CarInterfaceBase):
         packets.clear()
         # Send inactive commands while it restarts, so that no other ECU misses its messages. It still sends them for 20 ms
         if restart_time is not None and time.monotonic() - restart_time > 0.02:
-          can_send(self.apply(structs.CarControl().as_reader())[1])
+          can_sends = self.apply(structs.CarControl().as_reader())[1]
+          # Its other messages repeat every four, counter included, so go on with the last four until it sends them again
+          for msg, last_time in last_times.items():
+            if time.monotonic() - last_time > ASCM_MSGS[msg] + 0.02:
+              can_sends.append(ascm_msgs[msg][0])
+              ascm_msgs[msg].rotate(-1)
+              last_times[msg] += ASCM_MSGS[msg]
+          can_send(can_sends)
       return new_packets
 
     self.CC.radar_needs_msgs = not self.CP.radarUnavailable

@@ -52,8 +52,10 @@ def create_adas_keepalive(bus):
   return [CanData(0x409, dat, bus), CanData(0x40a, dat, bus)]
 
 
-def create_ascm_status(packer, bus):
-  return packer.make_can_msg("ASCM_510", bus, {"VehicleAheadState": 0})
+def create_ascm_status(packer, bus, settings):
+  # The driver's settings stored in the ASCM, and no vehicle ahead
+  return [packer.make_can_msg("ASCM_365", bus, settings),
+          packer.make_can_msg("ASCM_510", bus, {"VehicleAheadState": 0})]
 
 
 def create_aeb_torque_reduction_request(packer, bus, torque, idx, active):

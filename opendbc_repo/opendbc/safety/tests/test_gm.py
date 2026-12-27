@@ -178,9 +178,10 @@ class TestGmAscmSafety(GmLongitudinalBase, TestGmSafetyBase):
     msgs = make((0x24B, 0, "021a400000000000"), (0x6F2, 0, "ff00000000000000"), (0x6F2, 2, "ff00000000000000"),
                 (0x320, 2, "20000000ffff"), (0x321, 2, "1000efff01"), (0x325, 2, "000040000001ffff"),
                 (0x2CD, 0, "402c03d3fc"), (0x365, 0, "80423000"), (0x510, 0, "00000000"))
-    # AEB's first stage, braking and release, and only the first stage's bit
+    # AEB's first stage, braking and release, only the first stage's bit, and a torque reduction
     aeb = make(*((0x320, 2, dat) for dat in ("0d0080008000", "29009ed4612b", "4900ac1853e6", "600090006ffd", "040000000000")),
-               *((0x321, 2, dat) for dat in ("2ed4d12c00", "6c1893e800", "4c18b3e800", "2000e00000")))
+               *((0x321, 2, dat) for dat in ("2ed4d12c00", "6c1893e800", "4c18b3e800", "2000e00000")),
+               (0x2CD, 0, "80aabe5540"))
 
     def allowed():
       self.assertFalse(any(self._tx(msg) for msg in aeb))

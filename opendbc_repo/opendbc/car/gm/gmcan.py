@@ -52,19 +52,29 @@ def create_adas_keepalive(bus):
   return [CanData(0x409, dat, bus), CanData(0x40a, dat, bus)]
 
 
-def create_ascm_status(bus, idx):
-  # Inactive ASCM status frames (captured while parked) for restart fill-in
-  # TODO: decode them and use the DBC
-  chksum = 0x10000 - 0x2c03 - idx
-  return [CanData(0x2cd, bytes([idx << 6, 0x2c, 0x03, chksum >> 8, chksum & 0xff]), bus),
-          CanData(0x365, b"\x80\x42\x30\x00", bus),
-          CanData(0x510, b"\x00\x00\x00\x00", bus)]
+def create_ascm_status(packer, bus):
+  # What the ASCM sends right after it starts: default settings, and no vehicle ahead
+  return [packer.make_can_msg("ASCM_365", bus, {"SET_ME_X80": 0x80, "SET_ME_X42": 0x42, "SET_ME_X30": 0x30}),
+          packer.make_can_msg("ASCM_510", bus, {"VehicleAheadState": 0})]
 
 
-def create_inactive_aeb_commands(bus, idx):
-  return [CanData(0x320, bytes([idx << 5, 0, 0, 0]) + (-idx & 0xffff).to_bytes(2, "big"), bus),
-          CanData(0x321, b"\x10\x00" + (0xf000 - idx).to_bytes(2, "big") + bytes([idx]), bus),
-          CanData(0x325, bytes([0, 0, idx << 6, 0]) + (-idx & 0x1ffff).to_bytes(4, "big"), bus)]
+def create_aeb_torque_reduction_request(packer, bus, torque, idx, active):
+  values = {
+    "RollingCounter": idx,
+    "AEBTorqueReductionActive": active,
+    "AEBTorqueReductionTarget": torque,
+  }
+
+  dat = packer.make_can_msg("ASCM_2CD", bus, values)[1]
+  values["AEBTorqueReductionChecksum"] = -(idx + int.from_bytes(dat[1:3], "big")) & 0xffff
+
+  return packer.make_can_msg("ASCM_2CD", bus, values)
+
+
+def create_inactive_aeb_commands(packer, bus, idx):
+  return [packer.make_can_msg("AEBCmd", bus, {"RollingCounter": idx, "AEBChecksum": -idx & 0xffff}),
+          packer.make_can_msg("AEBCmdRedundant", bus, {"RollingCounter": idx, "AEBNoRequest": 1, "AEBChecksum": -(idx + 0x1000) & 0xffff}),
+          packer.make_can_msg("ASCM_325", bus, {"RollingCounter": idx, "Checksum": -idx & 0x1ffff})]
 
 
 def create_gas_regen_command(packer, bus, throttle, idx, enabled, at_full_stop):

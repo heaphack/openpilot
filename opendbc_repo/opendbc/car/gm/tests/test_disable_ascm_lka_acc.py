@@ -3,7 +3,7 @@ from itertools import pairwise
 
 from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.can_definitions import CanData
-from opendbc.car.gm import disable_ascm_lka_acc as ascm
+from opendbc.car.gm import disable_ascm_lka_acc as ascm, gmcan
 from opendbc.car.gm.interface import CarInterface
 from opendbc.car.gm.radar_interface import RADAR_HEADER_MSG
 from opendbc.car.gm.values import CAR, CanBus, GMFlags, GMSafetyFlags
@@ -316,6 +316,23 @@ class TestAscmConnected(unittest.TestCase):
         ascm_back = min(t for t, _, ours in msgs if not ours and t > car.started + 0.1)
         assert all(t < ascm_back + car.period * (bus != CanBus.OBSTACLE) for t, _, ours in msgs if ours), hex(addr)
 
+  def test_inactive_msgs(self):
+    # recorded from a 2017 Volt's ASCM right after a restart at 30 m/s
+    CC = get_interface().CC
+    msgs = [*gmcan.create_ascm_status(CC.packer_pt, CanBus.POWERTRAIN),
+            gmcan.create_aeb_torque_reduction_request(CC.packer_pt, CanBus.POWERTRAIN, 0, 1, False),
+            *gmcan.create_inactive_aeb_commands(CC.packer_ch, CanBus.CHASSIS, 1)]
+    assert [(bus, addr, dat.hex()) for addr, dat, bus in msgs] == [
+      (0, 0x365, "80423000"), (0, 0x510, "00000000"), (0, 0x2CD, "402c03d3fc"),
+      (2, 0x320, "20000000ffff"), (2, 0x321, "1000efff01"), (2, 0x325, "000040000001ffff")]
+
+  def test_aeb_torque_reduction_request(self):
+    packer = get_interface().CC.packer_pt
+    recorded = gmcan.create_aeb_torque_reduction_request(packer, CanBus.POWERTRAIN, 190, 1, False)
+    assert recorded == (0x2CD, bytes.fromhex("402c62d39d"), 0)
+    active = gmcan.create_aeb_torque_reduction_request(packer, CanBus.POWERTRAIN, -650, 2, True)
+    assert active == (0x2CD, bytes.fromhex("80aabe5540"), 0)
+
   @parameterized("delay", [0.007 * i for i in range(30)])
   def test_fill_in(self, delay):
     CI = get_interface()
@@ -325,6 +342,7 @@ class TestAscmConnected(unittest.TestCase):
 
     sent = {(msg.src, msg.address) for msg in car.sent}
     assert sent == set(MSGS) | MSGS_TO_RADAR | {(0, 0x24B), (0, 0x6F2), (2, 0x6F2)}
+    assert {msg.dat[1:3].hex() for msg in car.sent if msg.address == 0x2CD} == {"2c03"}  # inactive, 0 Nm
 
     self.check_fill_in(car, STOPPED_MSGS)
 

@@ -95,8 +95,9 @@ def inactive_acc_and_aeb(controller) -> list[CanData]:
     gmcan.create_gas_regen_command(controller.packer_pt, CanBus.POWERTRAIN, controller.params.INACTIVE_REGEN, idx, False, False),
     gmcan.create_friction_brake_command(controller.packer_ch, CanBus.CHASSIS, 0, idx, False, False, False, controller.CP),
     gmcan.create_acc_dashboard_command(controller.packer_pt, CanBus.POWERTRAIN, False, 0, structs.CarControl.HUDControl(), False),
-    *gmcan.create_ascm_status(CanBus.POWERTRAIN, idx),
-    *gmcan.create_inactive_aeb_commands(CanBus.CHASSIS, idx),
+    *gmcan.create_ascm_status(controller.packer_pt, CanBus.POWERTRAIN),
+    gmcan.create_aeb_torque_reduction_request(controller.packer_pt, CanBus.POWERTRAIN, 0, idx, False),
+    *gmcan.create_inactive_aeb_commands(controller.packer_ch, CanBus.CHASSIS, idx),
   ]
 
 

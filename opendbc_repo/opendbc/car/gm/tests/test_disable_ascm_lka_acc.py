@@ -42,7 +42,8 @@ class FakeAscm:
     self.ignition = True
     self.cruise_state = 0
     self.stored = {0x400093E8: 0, 0x400093EC: 0xDC, 0x400093ED: 0xBA}
-    self.xcp_at = 0.5  # when the second processor's opens
+    self.xcp_at = 0.45  # when the second processor's opens
+    self.back_at = 0.595  # when it sends again, 0.595 to 0.626 in the car
     self.fail = None  # address of a write to reject, or "window" or "second processor" to not open XCP
     self.restarts = -1
     self.start()
@@ -83,13 +84,13 @@ class FakeAscm:
       self.xcp_open[0] = False
     if self.xcp_at < uptime < self.xcp_at + 0.01 and self.mem[0x400093E8] == 0xA5 and self.fail != "second processor":
       self.xcp_open[2] = True
-    if 0.63 < uptime < 0.632 or 8. < uptime < 8.002:
+    if self.back_at - 0.01 < uptime < self.back_at - 0.008 or 8. < uptime < 8.002:
       self.enable_allowed()
     if uptime > 0.1:
       self.seen |= {msg for msg in MSGS if self.sends(msg)}
 
     ms = round(self.now * 1000)
-    if ms % 20 == 0 and (uptime > 0.72 or uptime < 0.02):
+    if ms % 20 == 0 and (uptime > self.back_at + 0.1 or uptime < 0.02):
       self.send(0x306, bytes(8), CanBus.OBSTACLE)
     counter = ms // 40 % 4
     dats = {0x180: [ms // 100 % 4 << 4], 0x2CB: [counter << 6], 0x2CD: [counter << 6], 0x315: [0, 0, 0, 0, counter],
@@ -108,7 +109,7 @@ class FakeAscm:
     uptime = self.now - self.started
     if uptime < (0.02 if msg[0] == CanBus.CHASSIS else 0.01):  # it still sends after its reply
       return msg in self.last_msgs
-    return uptime > 0.64 and bool(self.mem[addr] & bit)
+    return uptime > self.back_at and bool(self.mem[addr] & bit)
 
   @property
   def stock(self):
@@ -195,14 +196,14 @@ class TestDisableAscmLkaAcc(unittest.TestCase):
     assert car.restarts == 1
     assert car.seen == set(MSGS) - STOPPED_MSGS
 
-  @parameterized("xcp_at", [0.55 + 0.005 * i for i in range(30)])
+  @parameterized("xcp_at", [0.5 + 0.005 * i for i in range(30)])
   def test_late(self, xcp_at):
     # openpilot gives up if it could already be sending 0x315
     car = FakeAscm()
     car.xcp_at = xcp_at
     disabled = car.run()
-    assert disabled or xcp_at > 0.57
-    assert not disabled or xcp_at < 0.62
+    assert disabled or xcp_at > 0.52
+    assert not disabled or xcp_at < 0.58
     car.sleep(0.1)
     for _ in range(2):
       assert {msg for msg in MSGS if not car.sends(msg)} == (STOPPED_MSGS if disabled else set())
@@ -296,14 +297,12 @@ class TestAscmConnected(unittest.TestCase):
     # no gap is too long for another ECU
     counters = {0x180: lambda dat: dat[0] >> 4, 0x2CB: lambda dat: dat[0] >> 6, 0x306: lambda dat: dat[0] >> 6, 0x315: lambda dat: dat[4],
                 0x2CD: lambda dat: dat[0] >> 6, 0x320: lambda dat: dat[0] >> 5, 0x321: lambda dat: dat[4], 0x325: lambda dat: dat[2] >> 6}
-    max_gaps = {0x180: 0.2, 0x306: 0.11, 0x409: 1.2, 0x40A: 1.2, 0x510: 0.14}
+    max_gaps = {0x180: 0.2, 0x2CB: 0.13, 0x306: 0.11, 0x315: 0.13, 0x370: 0.13, 0x409: 1.2, 0x40A: 1.2, 0x510: 0.14}
     for bus, addr in [*MSGS, (1, 0x306)]:
       msgs = [(t, msg, ours) for t, msg, ours in car.bus if (msg.src, msg.address) == (bus, addr) and t > car.started - 0.5]
       times = [t for t, *_ in msgs]
       gaps = [b - a for a, b in pairwise([*times, car.now])]
-      # openpilot stops earlier if they are all coming back
-      max_gap = max_gaps.get(addr, 0.09) + (0.07 if not stopped_msgs and bus != CanBus.OBSTACLE else 0.)
-      assert max(gaps) < max_gap, (hex(addr), max(gaps))
+      assert max(gaps) < max_gaps.get(addr, 0.09), (hex(addr), max(gaps))
       if addr in counters:
         sent = [counters[addr](msg.dat) % 4 for t, msg, ours in msgs if ours and t > car.started]
         assert all((b - a) % 4 == 1 for a, b in pairwise(sent)), (hex(addr), sent)
@@ -312,9 +311,9 @@ class TestAscmConnected(unittest.TestCase):
         assert min(gaps[:-1]) > 0.015
         assert min(t for t, _, ours in msgs if ours and t > car.started) > car.started + 0.05
       if (bus, addr) not in stopped_msgs:
-        # the radar faults if openpilot's messages are mixed with the ASCM's
+        # the radar faults if openpilot's messages are mixed with the ASCM's, others would see the counters jump
         ascm_back = min(t for t, _, ours in msgs if not ours and t > car.started + 0.1)
-        assert all(t < ascm_back + car.period * (bus != CanBus.OBSTACLE) for t, _, ours in msgs if ours), hex(addr)
+        assert all(t < ascm_back for t, _, ours in msgs if ours), hex(addr)
 
   def test_inactive_msgs(self):
     # recorded from a 2017 Volt's ASCM right after a restart at 30 m/s

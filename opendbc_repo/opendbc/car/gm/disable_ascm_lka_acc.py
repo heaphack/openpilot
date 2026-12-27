@@ -68,11 +68,11 @@ def fill_in(controller, CS) -> CanSendsPerLoop:
   yield from ([], [])  # ASCM keeps sending for up to 21 ms after its restart reply
 
   # Start the rolling counters so they end on 0, the ASCM's start again with 1
-  controller.frame, controller.lka_steering_cmd_counter = 8, 3
+  controller.frame, controller.lka_steering_cmd_counter = 12, 3
 
   for i in range(64):
     can_sends = []
-    if i < 60:  # ASCM messages on buses 0 and 2 are back 0.6 s after its reply
+    if i < 56:  # ASCM messages on buses 0 and 2 are back 0.58 s after its reply at the earliest
       if i % 4 == 0:
         can_sends += inactive_acc_and_aeb(controller)
       if i % 10 == 2:  # the EPS faults if 0x180 is too close to the ASCM's last one

@@ -74,7 +74,7 @@ def fill_in(controller, CS) -> CanSendsPerLoop:
     can_sends = []
     if i < 56:  # ASCM messages on buses 0 and 2 are back 0.58 s after its reply at the earliest
       if i % 4 == 0:
-        can_sends += inactive_acc_and_aeb(controller)
+        can_sends += inactive_acc_and_aeb(controller, CS)
       if i % 10 == 2:  # the EPS faults if 0x180 is too close to the ASCM's last one
         can_sends.append(gmcan.create_steering_control(controller.packer_pt, CanBus.POWERTRAIN, 0, controller.lka_steering_cmd_counter % 4, False))
         can_sends += gmcan.create_adas_keepalive(CanBus.POWERTRAIN)
@@ -89,13 +89,13 @@ def fill_in(controller, CS) -> CanSendsPerLoop:
     yield can_sends
 
 
-def inactive_acc_and_aeb(controller) -> list[CanData]:
+def inactive_acc_and_aeb(controller, CS) -> list[CanData]:
   idx = controller.frame // 4 % 4
   return [
     gmcan.create_gas_regen_command(controller.packer_pt, CanBus.POWERTRAIN, controller.params.INACTIVE_REGEN, idx, False, False),
     gmcan.create_friction_brake_command(controller.packer_ch, CanBus.CHASSIS, 0, idx, False, False, False, controller.CP),
     gmcan.create_acc_dashboard_command(controller.packer_pt, CanBus.POWERTRAIN, False, 0, structs.CarControl.HUDControl(), False),
-    *gmcan.create_ascm_status(controller.packer_pt, CanBus.POWERTRAIN),
+    *gmcan.create_ascm_status(controller.packer_pt, CanBus.POWERTRAIN, CS.can_parsers[Bus.pt].vl["ASCM_365"]),
     gmcan.create_aeb_torque_reduction_request(controller.packer_pt, CanBus.POWERTRAIN, 0, idx, False),
     *gmcan.create_inactive_aeb_commands(controller.packer_ch, CanBus.CHASSIS, idx),
   ]

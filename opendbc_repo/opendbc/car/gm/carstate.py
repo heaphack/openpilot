@@ -172,6 +172,10 @@ class CarState(CarStateBase):
       pt_messages += [
         ("ASCMLKASteeringCmd", float('nan')),
       ]
+    if CP.flags & GMFlags.DISABLE_ASCM_LKA_ACC:
+      pt_messages += [
+        ("ASCM_365", float('nan')),  # pauses while the ASCM restarts
+      ]
 
     loopback_messages = [
       ("ASCMLKASteeringCmd", float('nan')),

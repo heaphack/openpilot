@@ -52,9 +52,9 @@ def create_adas_keepalive(bus):
   return [CanData(0x409, dat, bus), CanData(0x40a, dat, bus)]
 
 
-def create_ascm_status(packer, bus):
-  # What the ASCM sends right after it starts: default settings, and no vehicle ahead
-  return [packer.make_can_msg("ASCM_365", bus, {"SET_ME_X80": 0x80, "SET_ME_X42": 0x42, "SET_ME_X30": 0x30}),
+def create_ascm_status(packer, bus, settings):
+  # The driver's settings stored in the ASCM, and no vehicle ahead
+  return [packer.make_can_msg("ASCM_365", bus, settings),
           packer.make_can_msg("ASCM_510", bus, {"VehicleAheadState": 0})]
 
 

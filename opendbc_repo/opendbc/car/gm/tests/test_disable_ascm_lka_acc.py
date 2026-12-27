@@ -41,6 +41,7 @@ class FakeAscm:
     self.bus: list[tuple[float, CanData, bool]] = []  # everything on the car's buses, and if it's from openpilot
     self.ignition = True
     self.cruise_state = 0
+    self.settings = bytes.fromhex("80423000")
     self.stored = {0x400093E8: 0, 0x400093EC: 0xDC, 0x400093ED: 0xBA}
     self.xcp_at = 0.45  # when the second processor's opens
     self.back_at = 0.595  # when it sends again, 0.595 to 0.626 in the car
@@ -94,7 +95,7 @@ class FakeAscm:
       self.send(0x306, bytes(8), CanBus.OBSTACLE)
     counter = ms // 40 % 4
     dats = {0x180: [ms // 100 % 4 << 4], 0x2CB: [counter << 6], 0x2CD: [counter << 6], 0x315: [0, 0, 0, 0, counter],
-            0x320: [counter << 5], 0x321: [0x10, 0, 0, 0, counter], 0x325: [0, 0, counter << 6]}
+            0x320: [counter << 5], 0x321: [0x10, 0, 0, 0, counter], 0x325: [0, 0, counter << 6], 0x365: self.settings}
     for bus, addr in MSGS:
       period, offset = (100, 0) if addr in (0x180, 0x409, 0x40A, 0x510) else (40, 10 * (bus == CanBus.CHASSIS))
       if ms % period == offset and self.sends((bus, addr)):
@@ -315,10 +316,21 @@ class TestAscmConnected(unittest.TestCase):
         ascm_back = min(t for t, _, ours in msgs if not ours and t > car.started + 0.1)
         assert all(t < ascm_back for t, _, ours in msgs if ours), hex(addr)
 
+  def test_keeps_settings(self):
+    car, CI = FakeAscm(), get_interface()
+    car.settings = bytes.fromhex("80222000")  # forward collision alert only, go notifier off
+    assert not car.drive(CI, 4.).carNotReady
+    car.ignition = False
+    car.drive(CI, 2.)
+    assert car.restarts == 2
+    sent = [msg.dat for msg in car.sent if msg.address == 0x365]
+    assert len(sent) == 28 and set(sent) == {car.settings}
+
   def test_inactive_msgs(self):
     # recorded from a 2017 Volt's ASCM right after a restart at 30 m/s
     CC = get_interface().CC
-    msgs = [*gmcan.create_ascm_status(CC.packer_pt, CanBus.POWERTRAIN),
+    settings = {"ForwardCollisionSettingAvailable": 1, "ForwardCollisionSetting": 3, "GoNotifierSettingAvailable": 1, "GoNotifierSetting": 2}
+    msgs = [*gmcan.create_ascm_status(CC.packer_pt, CanBus.POWERTRAIN, settings),
             gmcan.create_aeb_torque_reduction_request(CC.packer_pt, CanBus.POWERTRAIN, 0, 1, False),
             *gmcan.create_inactive_aeb_commands(CC.packer_ch, CanBus.CHASSIS, 1)]
     assert [(bus, addr, dat.hex()) for addr, dat, bus in msgs] == [

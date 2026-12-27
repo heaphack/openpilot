@@ -41,7 +41,6 @@ class FakeAscm:
     self.bus: list[tuple[float, CanData, bool]] = []  # everything on the car's buses, and if it's from openpilot
     self.ignition = True
     self.cruise_state = 0
-    self.settings = bytes.fromhex("80423000")
     self.stored = {0x400093E8: 0, 0x400093EC: 0xDC, 0x400093ED: 0xBA}
     self.xcp_at = 0.45  # when the second processor's opens
     self.back_at = 0.595  # when it sends again, 0.595 to 0.626 in the car
@@ -97,7 +96,7 @@ class FakeAscm:
       self.send(0x306, bytes(8), CanBus.OBSTACLE)
     counter = ms // 40 % 4
     dats = {0x180: [ms // 100 % 4 << 4], 0x2CB: [counter << 6], 0x2CD: [counter << 6], 0x315: [0, 0, 0, 0, counter],
-            0x320: [counter << 5], 0x321: [0x10, 0, 0, 0, counter], 0x325: [0, 0, counter << 6], 0x365: self.settings}
+            0x320: [counter << 5], 0x321: [0x10, 0, 0, 0, counter], 0x325: [0, 0, counter << 6]}
     for bus, addr in MSGS:
       period, offset = (100, 0) if addr in (0x180, 0x409, 0x40A, 0x510) else (40, 10 * (bus == CanBus.CHASSIS))
       if ms % period == offset and self.sends((bus, addr)):
@@ -300,7 +299,8 @@ class TestAscmConnected(unittest.TestCase):
     # no gap is too long for another ECU
     counters = {0x180: lambda dat: dat[0] >> 4, 0x2CB: lambda dat: dat[0] >> 6, 0x306: lambda dat: dat[0] >> 6, 0x315: lambda dat: dat[4],
                 0x2CD: lambda dat: dat[0] >> 6, 0x320: lambda dat: dat[0] >> 5, 0x321: lambda dat: dat[4], 0x325: lambda dat: dat[2] >> 6}
-    max_gaps = {0x180: 0.2, 0x2CB: 0.13, 0x306: 0.11, 0x315: 0.13, 0x370: 0.13, 0x409: 1.2, 0x40A: 1.2, 0x510: 0.14}
+    max_gaps = {0x180: 0.2, 0x2CB: 0.13, 0x306: 0.11, 0x315: 0.13, 0x370: 0.13, 0x409: 1.2, 0x40A: 1.2, 0x510: 0.14,
+                0x365: 0.7}  # not filled in
     for bus, addr in [*MSGS, (1, 0x306)]:
       msgs = [(t, msg, ours) for t, msg, ours in car.bus if (msg.src, msg.address) == (bus, addr) and t > car.started - 0.5]
       times = [t for t, *_ in msgs]
@@ -318,25 +318,14 @@ class TestAscmConnected(unittest.TestCase):
         ascm_back = min(t for t, _, ours in msgs if not ours and t > car.started + 0.1)
         assert all(t < ascm_back for t, _, ours in msgs if ours), hex(addr)
 
-  def test_keeps_settings(self):
-    car, CI = FakeAscm(), get_interface()
-    car.settings = bytes.fromhex("80222000")  # forward collision alert only, go notifier off
-    assert not car.drive(CI, 4.).carNotReady
-    car.ignition = False
-    car.drive(CI, 2.)
-    assert car.restarts == 2
-    sent = [msg.dat for msg in car.sent if msg.address == 0x365]
-    assert len(sent) == 28 and set(sent) == {car.settings}
-
   def test_inactive_msgs(self):
     # recorded from a 2017 Volt's ASCM right after a restart at 30 m/s
     CC = get_interface().CC
-    settings = {"ForwardCollisionSettingAvailable": 1, "ForwardCollisionSetting": 3, "GoNotifierSettingAvailable": 1, "GoNotifierSetting": 2}
-    msgs = [*gmcan.create_ascm_status(CC.packer_pt, CanBus.POWERTRAIN, settings),
+    msgs = [gmcan.create_ascm_status(CC.packer_pt, CanBus.POWERTRAIN),
             gmcan.create_aeb_torque_reduction_request(CC.packer_pt, CanBus.POWERTRAIN, 0, 1, False),
             *gmcan.create_inactive_aeb_commands(CC.packer_ch, CanBus.CHASSIS, 1)]
     assert [(bus, addr, dat.hex()) for addr, dat, bus in msgs] == [
-      (0, 0x365, "80423000"), (0, 0x510, "00000000"), (0, 0x2CD, "402c03d3fc"),
+      (0, 0x510, "00000000"), (0, 0x2CD, "402c03d3fc"),
       (2, 0x320, "20000000ffff"), (2, 0x321, "1000efff01"), (2, 0x325, "000040000001ffff")]
 
   def test_aeb_torque_reduction_request(self):
@@ -354,7 +343,7 @@ class TestAscmConnected(unittest.TestCase):
     car.drive(CI, 2.)
 
     sent = {(msg.src, msg.address) for msg in car.sent}
-    assert sent == set(MSGS) | MSGS_TO_RADAR | {(0, 0x24B), (0, 0x6F2), (2, 0x6F2)}
+    assert sent == set(MSGS) - {(0, 0x365)} | MSGS_TO_RADAR | {(0, 0x24B), (0, 0x6F2), (2, 0x6F2)}
     assert {msg.dat[1:3].hex() for msg in car.sent if msg.address == 0x2CD} == {"2c03"}  # inactive, 0 Nm
 
     self.check_fill_in(car, STOPPED_MSGS)

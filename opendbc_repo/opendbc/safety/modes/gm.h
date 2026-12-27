@@ -13,10 +13,19 @@
              {0xBE, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}}},  /* Escalade */ \
     {.msg = {{0x1C4, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
     {.msg = {{0xC9, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+    {.msg = {{0x1F1, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
 
 #define GM_BTN_RESUME 2U
 #define GM_BTN_SET 3U
 #define GM_BTN_CANCEL 6U
+
+// cppcheck-suppress unusedFunction ; used in ignition.h
+static bool gm_ignition(const CANPacket_t *msg) {
+  // SystemPowerMode (2=Run, 3=Crank Request)
+  const bool car_on = GET_BIT(msg, 1U);
+  // Hold ignition for 0.85 s after the car is turned off, so openpilot can restart the ASCM and fill in for it
+  return car_on || ((safety.gm_ts_ignition_on != 0U) && (safety_get_ts_elapsed(safety_ts, safety.gm_ts_ignition_on) < 850000U));
+}
 
 static void gm_rx_hook(const CANPacket_t *msg) {
   const uint32_t GM_STANDSTILL_THRSLD = 10U;  // 0.311kph
@@ -76,6 +85,10 @@ static void gm_rx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, 0xBDU, 0U)) {
     safety.regen_braking = (msg->data[0] >> 4) != 0U;
   }
+
+  if (msg_matches(msg, 0x1F1U, 0U) && GET_BIT(msg, 1U) && safety_setup.gm_disable_ascm_lka_acc) {
+    safety.gm_ts_ignition_on = safety_ts;  // for gm_ignition, which runs outside the safety hooks and can't write it
+  }
 }
 
 static bool gm_tx_hook(const CANPacket_t *msg) {
@@ -127,6 +140,25 @@ static bool gm_tx_hook(const CANPacket_t *msg) {
     }
   }
 
+  // AEB: block all actuation. 0x320 and 0x321 carry the same request
+  const uint32_t AEB_320_COUNTER_MASK = 0x60000000U;
+  const bool aeb_req = (msg->addr == 0x320U) && ((GET_BYTES_BE(msg, 0, 4) & ~AEB_320_COUNTER_MASK) != 0U);
+  const bool aeb_req_2 = (msg->addr == 0x321U) && (GET_BYTES_BE(msg, 0, 2) != 0x1000U);
+  if (aeb_req || aeb_req_2) {
+    tx = false;
+  }
+
+  // ASCM: openpilot may only disable its LKA and ACC and fill in for it while there's no relay check. A restart pauses that for 1 to 2 s
+  if (safety_setup.gm_disable_ascm_lka_acc && (msg->addr == 0x24BU) && (GET_BYTES_BE(msg, 0, 4) == 0x03AE0302U)) {
+    safety.safety_mode_cnt = 0U;
+  }
+  const bool ascm_restarting = safety_setup.gm_disable_ascm_lka_acc && (safety.safety_mode_cnt <= 1U);
+  const bool only_restarting = (msg->addr == 0x24BU) || (msg->addr == 0x6F2U) || (msg->addr == 0x2CDU) || (msg->addr == 0x365U) ||
+                               (msg->addr == 0x510U) || (msg->addr == 0x320U) || (msg->addr == 0x321U) || (msg->addr == 0x325U);
+  if (only_restarting && !ascm_restarting) {
+    tx = false;
+  }
+
   // BUTTONS: used for resume spamming and cruise cancellation with stock longitudinal
   if (safety_setup.gm_pcm_cruise && (msg->addr == 0x1E1U)) {
     uint8_t button = (msg->data[5] >> 4) & 0x7U;
@@ -143,6 +175,7 @@ static bool gm_tx_hook(const CANPacket_t *msg) {
 static safety_config gm_init(uint16_t param) {
   const uint16_t GM_PARAM_HW_CAM = 1;
   const uint16_t GM_PARAM_EV = 4;
+  const uint16_t GM_PARAM_DISABLE_ASCM_LKA_ACC = 8;
 
   // common safety checks assume unscaled integer values
   enum { GM_GAS_TO_CAN = 8 };  // 1 / 0.125
@@ -160,11 +193,21 @@ static safety_config gm_init(uint16_t param) {
     {0x40A, 0, 7, .check_relay = false},
     {0x2CB, 0, 8, .check_relay = true},
     {0x370, 0, 6, .check_relay = false},
+    {0x24B, 0, 8, .check_relay = false},  // ASCM diagnostics
+    {0x6F2, 0, 8, .check_relay = false},  // ASCM XCP
+    {0x6F2, 2, 8, .check_relay = false},
     {0xA1, 1, 7, .check_relay = false},
     {0x306, 1, 8, .check_relay = false},
     {0x308, 1, 7, .check_relay = false},
     {0x310, 1, 2, .check_relay = false},
     {0x315, 2, 5, .check_relay = false},
+    // fill-in for the ASCM's other messages while it restarts
+    {0x2CD, 0, 5, .check_relay = false},
+    {0x365, 0, 4, .check_relay = false},
+    {0x510, 0, 4, .check_relay = false},
+    {0x320, 2, 6, .check_relay = false},
+    {0x321, 2, 5, .check_relay = false},
+    {0x325, 2, 8, .check_relay = false},
   };
 
   static const LongitudinalLimits GM_CAM_LONG_LIMITS = {
@@ -209,6 +252,7 @@ static safety_config gm_init(uint16_t param) {
   }
 
   safety_setup.gm_pcm_cruise = (safety_setup.gm_hw == GM_CAM);
+  safety_setup.gm_disable_ascm_lka_acc = GET_FLAG(param, GM_PARAM_DISABLE_ASCM_LKA_ACC);
 
   safety_config ret;
   if (safety_setup.gm_hw == GM_CAM) {

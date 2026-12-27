@@ -6,6 +6,7 @@ from opendbc.car import get_safety_config, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.gm.carcontroller import CarController
 from opendbc.car.gm.carstate import CarState
+from opendbc.car.gm.disable_ascm_lka_acc import ASCM_ADDR, ASCM_FW
 from opendbc.car.gm.radar_interface import RadarInterface, RADAR_HEADER_MSG, CAMERA_DATA_HEADER_MSG
 from opendbc.car.gm.values import CAR, CarControllerParams, EV_CAR, CAMERA_ACC_CAR, SDGM_CAR, ALT_ACCS, CanBus, GMFlags, GMSafetyFlags
 from opendbc.car.interfaces import CarInterfaceBase, TorqueFromLateralAccelCallbackType, LateralAccelFromTorqueCallbackType
@@ -27,6 +28,11 @@ class CarInterface(CarInterfaceBase):
 
   DRIVABLE_GEARS = (structs.CarState.GearShifter.sport, structs.CarState.GearShifter.low,
                     structs.CarState.GearShifter.eco, structs.CarState.GearShifter.manumatic)
+
+  def update(self, can_packets):
+    assert isinstance(self.CS, CarState)
+    self.CS.can_packets = can_packets
+    return super().update(can_packets)
 
   @staticmethod
   def get_pid_accel_limits(CP, current_speed, cruise_speed):
@@ -157,6 +163,9 @@ class CarInterface(CarInterfaceBase):
       ret.lateralTuning.pid.kiV = [0.]
       ret.lateralTuning.pid.kf = 1.  # get_steer_feedforward_volt()
       ret.steerActuatorDelay = 0.2
+      if ASCM_FW <= {fw.fwVersion for fw in car_fw if fw.address == ASCM_ADDR}:
+        ret.flags |= GMFlags.DISABLE_ASCM_LKA_ACC.value
+        ret.safetyConfigs[0].safetyParam |= GMSafetyFlags.DISABLE_ASCM_LKA_ACC.value
 
     elif candidate == CAR.GMC_ACADIA:
       ret.minEnableSpeed = -1.  # engage speed is decided by pcm

@@ -6,6 +6,7 @@
 
 #include "opendbc/safety/can.h"
 #include "opendbc/safety/helpers.h"
+#include "opendbc/safety/modes/gm.h"
 
 // read and reset by panda's firmware
 extern bool ignition_can;
@@ -39,8 +40,7 @@ void ignition_can_reset(void) {
 void ignition_can_hook(const CANPacket_t *msg) {
   // GM exception
   if (msg_matches(msg, 0x1F1U, 0U, 8U)) {
-    // SystemPowerMode (2=Run, 3=Crank Request)
-    ignition_can = GET_BIT(msg, 1U);
+    ignition_can = gm_ignition(msg);
     ignition_can_cnt = 0U;
   }
 

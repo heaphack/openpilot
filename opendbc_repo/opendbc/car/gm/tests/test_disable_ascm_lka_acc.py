@@ -56,6 +56,7 @@ class FakeAscm:
     self.restarts += 1
     self.replied = self.restarts == 0
     self.xcp_open = {0: self.fail != "window", 2: False}
+    self.passed_on = 0  # XCP setting the second processor got from the first
     self.mta = 0
     self.mem = {**self.stored, **dict(ALLOWED.values()), **dict.fromkeys(ALLOWED, 0), 0x40002818: 1, 0x4000953C: 1, 0x400063C4: 0}
     self.seen = set()
@@ -83,8 +84,9 @@ class FakeAscm:
     if uptime > 0.332 and self.mem[0x40002818]:
       self.mem.update({0x40002818: 0, 0x400093E8: self.stored[0x400093E8]})
       self.xcp_open[0] = False
-    if self.xcp_at < uptime < self.xcp_at + 0.01 and self.mem[0x400093E8] == 0xA5 and self.fail != "second processor":
-      self.xcp_open[2] = True
+    if self.xcp_at < uptime < self.xcp_at + 0.12 and self.mem[0x400093E8] != self.passed_on:
+      self.passed_on = self.mem[0x400093E8]
+      self.xcp_open[2] = self.passed_on == 0xA5 and self.fail != "second processor"
     if self.back_at - 0.01 < uptime < self.back_at - 0.008 or 8. < uptime < 8.002:
       self.enable_allowed()
     if uptime > 0.1:

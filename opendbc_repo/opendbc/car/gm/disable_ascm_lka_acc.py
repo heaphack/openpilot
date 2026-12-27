@@ -111,11 +111,15 @@ def clear_lka_acc_bits(CS) -> CanSendsPerLoop:
   yield from xcp(CS, CanBus.CHASSIS, [COMMAND_CODE.CONNECT], tries=13)
   yield from clear_bits(CS, CanBus.CHASSIS, 0x400068A0, 0x4000689C, b'\x10')  # 0x315
 
-  # Close XCP again. Each processor closes it before it can reply
+  # Close XCP again. The second processor goes first: once the setting is off, it may close XCP by itself and no longer reply
+  yield from close_xcp(CS, CanBus.CHASSIS, 0x400063C4)
   yield from write(CS, CanBus.POWERTRAIN, XCP_SETTING, b'\x00')
-  for bus, open_addr in ((CanBus.POWERTRAIN, 0x4000953C), (CanBus.CHASSIS, 0x400063C4)):
-    yield from xcp(CS, bus, [COMMAND_CODE.SET_MTA, 0, 0, 0, *open_addr.to_bytes(4, 'big')])
-    yield [CanData(0x6F2, bytes([COMMAND_CODE.DOWNLOAD, 1, 0, 0, 0, 0, 0, 0]), bus)]
+  yield from close_xcp(CS, CanBus.POWERTRAIN, 0x4000953C)
+
+
+def close_xcp(CS, bus: int, open_addr: int) -> CanSendsPerLoop:
+  yield from xcp(CS, bus, [COMMAND_CODE.SET_MTA, 0, 0, 0, *open_addr.to_bytes(4, 'big')])
+  yield [CanData(0x6F2, bytes([COMMAND_CODE.DOWNLOAD, 1, 0, 0, 0, 0, 0, 0]), bus)]  # closes before it can reply
 
 
 def clear_bits(CS, bus: int, allowed: int, enabled: int, bits: bytes) -> CanSendsPerLoop:

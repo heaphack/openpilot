@@ -212,9 +212,17 @@ class TestGmAscmSafety(GmLongitudinalBase, TestGmSafetyBase):
       self.assertEqual(allowed(), {False})
       self.assertTrue(tx_restart())
 
+    # also while the car is off
+    for car_on in (True, False, True):
+      for _ in range(3):
+        self.safety.safety_tick()
+        self._rx(common.make_msg(0, 0x1F1, dat=bytes([0xA2 if car_on else 0xA0] + [0] * 7)))
+      self.assertEqual(allowed(), {not car_on})
+      if not car_on:
+        self._rx(common.make_msg(0, 0x180, 4))
+        self.assertFalse(self.safety.get_relay_malfunction())
+
     # its LKA and ACC weren't disabled
-    for _ in range(2):
-      self.safety.safety_tick()
     self._rx(common.make_msg(0, 0x180, 4))
     self.assertTrue(self.safety.get_relay_malfunction())
     self.assertFalse(tx_restart())

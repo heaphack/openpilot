@@ -4,9 +4,10 @@ The brake module (EBCM) takes both the ASCM's AEB and openpilot's ACC commands, 
 
 The ASCM has a transmit bit for each message in its RAM, which can be written over XCP, a memory access protocol. XCP is
 normally closed, but open for 150 ms during a restart. So openpilot restarts the ASCM and fills in for it until it's back.
-Only RAM is changed: any restart makes the ASCM stock again.
+It leaves XCP open, to set the bits again when the car is turned off. Only RAM is changed: any restart makes the ASCM stock again.
 """
 from collections.abc import Generator
+from itertools import zip_longest
 
 from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.can_definitions import CanData
@@ -21,6 +22,12 @@ ASCM_FW = {b'\x05\x0f\x1d\x15', b'\x05\x0f\x1d\x34'}
 
 XCP_SETTING_UNREAD = 0x40002818  # cleared once the ASCM has read its stored XCP setting, which is off and closes XCP
 XCP_SETTING = 0x400093E8  # its RAM copy of that setting. 0xa5 is on, which also opens the second processor's XCP
+
+# For each processor: addresses of its allowed and its enabled messages, and the bits of its LKA and ACC messages
+LKA_ACC_BITS = {
+  CanBus.POWERTRAIN: (0x40009B38, 0x40009B2C, b'\x0c\x40\x0c'),  # 0x409, 0x40A, 0x370, 0x180, 0x2CB
+  CanBus.CHASSIS: (0x400068A0, 0x4000689C, b'\x10'),  # 0x315
+}
 
 CanSendsPerLoop = Generator[list[CanData], None, None]
 
@@ -47,11 +54,13 @@ def disable_ascm_lka_acc(controller, CS) -> Generator[list[CanData] | None, None
       yield from fill_in_msgs
       while ignition(CS):
         yield None
+      # Not with a restart: the ASCM stays on for minutes, and only saves the settings the driver has changed when it shuts down
+      yield from set_lka_acc_bits(CS)
+      return
     except TimeoutError:
-      carlog.exception("ASCM's LKA and ACC not disabled")
+      carlog.exception("ASCM's LKA and ACC not disabled or enabled again, restarting it")
       yield from fill_in_msgs
 
-    # Restore stock ASCM on failure or car-off (it stays powered for minutes, so a quick car restart wouldn't clear RAM)
     yield from restart(CS, tries=5)  # ASCM ignores restart requests for ~0.7 s after a restart
     yield from fill_in(controller, CS)
   except TimeoutError:
@@ -107,29 +116,44 @@ def clear_lka_acc_bits(CS) -> CanSendsPerLoop:
   yield from write(CS, CanBus.POWERTRAIN, XCP_SETTING, b'\xa5')
 
   # The first processor goes first: without its gas message, stock ACC can't engage if the second one fails
-  yield from clear_bits(CS, CanBus.POWERTRAIN, 0x40009B38, 0x40009B2C, b'\x0c\x40\x0c')  # 0x409, 0x40A, 0x370, 0x180, 0x2CB
+  yield from clear_bits(CS, CanBus.POWERTRAIN)
   yield from xcp(CS, CanBus.CHASSIS, [COMMAND_CODE.CONNECT], tries=13)
-  yield from clear_bits(CS, CanBus.CHASSIS, 0x400068A0, 0x4000689C, b'\x10')  # 0x315
-
-  # Close XCP again. The second processor goes first: once the setting is off, it may close XCP by itself and no longer reply
-  yield from close_xcp(CS, CanBus.CHASSIS, 0x400063C4)
-  yield from write(CS, CanBus.POWERTRAIN, XCP_SETTING, b'\x00')
-  yield from close_xcp(CS, CanBus.POWERTRAIN, 0x4000953C)
+  yield from clear_bits(CS, CanBus.CHASSIS)
 
 
-def close_xcp(CS, bus: int, open_addr: int) -> CanSendsPerLoop:
-  yield from xcp(CS, bus, [COMMAND_CODE.SET_MTA, 0, 0, 0, *open_addr.to_bytes(4, 'big')])
-  yield [CanData(0x6F2, bytes([COMMAND_CODE.DOWNLOAD, 1, 0, 0, 0, 0, 0, 0]), bus)]  # closes before it can reply
-
-
-def clear_bits(CS, bus: int, allowed: int, enabled: int, bits: bytes) -> CanSendsPerLoop:
-  yield from xcp(CS, bus, [COMMAND_CODE.SHORT_UPLOAD, len(bits), 0, 0, *allowed.to_bytes(4, 'big')])
-  dat = find_reply(CS, 0x6F2, bus, b'\xff')[1:len(bits) + 1]  # re-read SHORT_UPLOAD reply from this loop's packets (byte 0 is 0xFF)
+def clear_bits(CS, bus: int) -> CanSendsPerLoop:
+  allowed, enabled, bits = LKA_ACC_BITS[bus]
+  yield from read(CS, bus, allowed, len(bits))
+  dat = read_data(CS, bus, len(bits))
   yield from write(CS, bus, allowed, bytes(d & ~b for d, b in zip(dat, bits, strict=True)))
 
   # The ASCM copies the allowed bits to its enabled bits when it starts sending, 0.6 s after the restart. Give up if it already has
-  read_enabled = bytes([COMMAND_CODE.SHORT_UPLOAD, len(bits), 0, 0, *enabled.to_bytes(4, 'big')])
-  yield from request(CS, 0x6F2, read_enabled, bus, b'\xff' + bytes(len(bits)))
+  yield from read(CS, bus, enabled, len(bits))
+  if any(read_data(CS, bus, len(bits))):
+    raise TimeoutError("ASCM is already sending")
+
+
+def set_lka_acc_bits(CS) -> CanSendsPerLoop:
+  # Both processors at once, so other ECUs don't miss the messages
+  for can_sends in zip_longest(*(set_bits(CS, bus) for bus in LKA_ACC_BITS), fillvalue=[]):
+    yield sum(can_sends, [])
+
+
+def set_bits(CS, bus: int) -> CanSendsPerLoop:
+  allowed, enabled, bits = LKA_ACC_BITS[bus]
+  yield from read(CS, bus, allowed, len(bits))
+  dat = read_data(CS, bus, len(bits))
+  for addr in (allowed, enabled):
+    yield from write(CS, bus, addr, bytes(d | b for d, b in zip(dat, bits, strict=True)))
+
+
+def read(CS, bus: int, addr: int, size: int) -> CanSendsPerLoop:
+  return xcp(CS, bus, [COMMAND_CODE.SHORT_UPLOAD, size, 0, 0, *addr.to_bytes(4, 'big')])
+
+
+def read_data(CS, bus: int, size: int) -> bytes:
+  """Only in the loop read() ends in, its reply is still in that loop's packets"""
+  return find_reply(CS, 0x6F2, bus, b'\xff')[1:size + 1]
 
 
 def write(CS, bus: int, addr: int, dat: bytes) -> CanSendsPerLoop:

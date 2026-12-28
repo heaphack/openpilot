@@ -23,7 +23,7 @@
 static bool gm_ignition(const CANPacket_t *msg) {
   // SystemPowerMode (2=Run, 3=Crank Request)
   const bool car_on = GET_BIT(msg, 1U);
-  // Hold ignition for 0.85 s after the car is turned off, so openpilot can restart the ASCM and fill in for it
+  // Hold ignition for 0.85 s after the car is turned off, so openpilot can make the ASCM stock again
   return car_on || ((safety.gm_ts_ignition_on != 0U) && (safety_get_ts_elapsed(safety_ts, safety.gm_ts_ignition_on) < 850000U));
 }
 
@@ -86,8 +86,12 @@ static void gm_rx_hook(const CANPacket_t *msg) {
     safety.regen_braking = (msg->data[0] >> 4) != 0U;
   }
 
-  if (msg_matches(msg, 0x1F1U, 0U) && GET_BIT(msg, 1U) && safety_setup.gm_disable_ascm_lka_acc) {
-    safety.gm_ts_ignition_on = safety_ts;  // for gm_ignition, which runs outside the safety hooks and can't write it
+  if (msg_matches(msg, 0x1F1U, 0U) && safety_setup.gm_disable_ascm_lka_acc) {
+    if (GET_BIT(msg, 1U)) {
+      safety.gm_ts_ignition_on = safety_ts;  // for gm_ignition, which runs outside the safety hooks and can't write it
+    } else {
+      safety.safety_mode_cnt = 0U;  // car is off: openpilot enables the ASCM's LKA and ACC again
+    }
   }
 }
 
@@ -149,7 +153,7 @@ static bool gm_tx_hook(const CANPacket_t *msg) {
     tx = false;
   }
 
-  // ASCM: openpilot may only disable its LKA and ACC and fill in for it while there's no relay check. A restart pauses that for 1 to 2 s
+  // ASCM: openpilot may only change its RAM and fill in for it while there's no relay check. A restart or car-off pauses that for 1 to 2 s
   if (safety_setup.gm_disable_ascm_lka_acc && (msg->addr == 0x24BU) && (GET_BYTES_BE(msg, 0, 4) == 0x03AE0302U)) {
     safety.safety_mode_cnt = 0U;
   }

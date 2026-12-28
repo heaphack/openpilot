@@ -57,8 +57,8 @@ class FakeAscm:
     self.replied = self.restarts == 0
     self.xcp_open = {0: self.fail != "window", 2: False}
     self.passed_on = 0  # XCP setting the second processor got from the first
-    self.mta = 0
-    self.mem = {**self.stored, **dict(ALLOWED.values()), **dict.fromkeys(ALLOWED, 0), 0x40002818: 1, 0x4000953C: 1, 0x400063C4: 0}
+    self.mta = {}
+    self.mem = {**self.stored, **dict(ALLOWED.values()), **dict.fromkeys(ALLOWED, 0), 0x40002818: 1}
     self.seen = set()
 
   def enable_allowed(self):
@@ -116,7 +116,7 @@ class FakeAscm:
 
   @property
   def stock(self):
-    return all(self.sends(msg) for msg in MSGS) and not any(self.xcp_open.values())
+    return all(self.sends(msg) for msg in MSGS)
 
   def can_recv(self, wait_for_one=False):
     if wait_for_one:
@@ -155,19 +155,16 @@ class FakeAscm:
     if dat[0] == 0xFF:
       return bytes.fromhex("ff05c10800080101")
     if dat[0] == 0xF6:
-      self.mta = int.from_bytes(dat[4:8], "big")
+      self.mta[bus] = int.from_bytes(dat[4:8], "big")
     elif dat[0] == 0xF4:
       addr = int.from_bytes(dat[4:8], "big")
       return [0xFF] + [self.mem[addr + i] for i in range(dat[1])]
     else:
       assert dat[0] == 0xF0
-      if self.fail == self.mta:
+      if self.fail == self.mta[bus]:
         self.fail = None
         return [0xFE, 0x24]
-      self.mem.update({self.mta + i: b for i, b in enumerate(dat[2:2 + dat[1]])})
-      if self.mta in (0x4000953C, 0x400063C4):
-        self.xcp_open[bus] = False
-        return None
+      self.mem.update({self.mta[bus] + i: b for i, b in enumerate(dat[2:2 + dat[1]])})
     return [0xFF]
 
   def monotonic_ns(self):
@@ -194,7 +191,7 @@ class TestDisableAscmLkaAcc(unittest.TestCase):
     car.sleep(0.1)
     for _ in range(2):
       assert {msg for msg in MSGS if not car.sends(msg)} == STOPPED_MSGS
-      assert not any(car.xcp_open.values()) and car.mem[0x400093E8] == 0
+      assert all(car.xcp_open.values())
       car.sleep(10.)
     assert car.restarts == 1
     assert car.seen == set(MSGS) - STOPPED_MSGS
@@ -276,7 +273,6 @@ class TestAscmConnected(unittest.TestCase):
 
     car.ignition = False
     assert car.drive(CI, 2 * car.period).carNotReady
-    assert car.restarts == 2
 
   @parameterized("connected", [True, False])
   def test_connected(self, connected):
@@ -293,25 +289,30 @@ class TestAscmConnected(unittest.TestCase):
     car.drive(CI, 5.)
     assert {(msg.src, msg.address) for msg in car.sent} == STOPPED_MSGS | (set() if connected else MSGS_TO_RADAR)
 
+  def check_gaps(self, car, start):
+    # no gap is too long for another ECU
+    max_gaps = {0x180: 0.2, 0x2CB: 0.13, 0x306: 0.11, 0x315: 0.13, 0x370: 0.13, 0x409: 1.2, 0x40A: 1.2, 0x510: 0.14}
+    for bus, addr in [*MSGS, (1, 0x306)]:
+      times = [t for t, msg, _ in car.bus if (msg.src, msg.address) == (bus, addr) and t > start]
+      gaps = [b - a for a, b in pairwise([*times, car.now])]
+      assert max(gaps) < max_gaps.get(addr, 0.09), (hex(addr), max(gaps))
+      assert addr != 0x180 or min(gaps[:-1]) > 0.015
+
   def check_fill_in(self, car, stopped_msgs):
+    self.check_gaps(car, car.started - 0.5)
+
     # the ASCM still sends for 20 ms after its reply
     assert not any(ours and (msg.src, msg.address) in MSGS and car.started < t < car.started + 0.035 for t, msg, ours in car.bus)
 
-    # no gap is too long for another ECU
     counters = {0x180: lambda dat: dat[0] >> 4, 0x2CB: lambda dat: dat[0] >> 6, 0x306: lambda dat: dat[0] >> 6, 0x315: lambda dat: dat[4],
                 0x2CD: lambda dat: dat[0] >> 6, 0x320: lambda dat: dat[0] >> 5, 0x321: lambda dat: dat[4], 0x325: lambda dat: dat[2] >> 6}
-    max_gaps = {0x180: 0.2, 0x2CB: 0.13, 0x306: 0.11, 0x315: 0.13, 0x370: 0.13, 0x409: 1.2, 0x40A: 1.2, 0x510: 0.14}
     for bus, addr in [*MSGS, (1, 0x306)]:
       msgs = [(t, msg, ours) for t, msg, ours in car.bus if (msg.src, msg.address) == (bus, addr) and t > car.started - 0.5]
-      times = [t for t, *_ in msgs]
-      gaps = [b - a for a, b in pairwise([*times, car.now])]
-      assert max(gaps) < max_gaps.get(addr, 0.09), (hex(addr), max(gaps))
       if addr in counters:
         sent = [counters[addr](msg.dat) % 4 for t, msg, ours in msgs if ours and t > car.started]
         assert all((b - a) % 4 == 1 for a, b in pairwise(sent)), (hex(addr), sent)
         assert sent[-1] == 0 or (bus, addr) in stopped_msgs, hex(addr)  # the ASCM starts with 1
       if addr == 0x180:
-        assert min(gaps[:-1]) > 0.015
         assert min(t for t, _, ours in msgs if ours and t > car.started) > car.started + 0.05
       if (bus, addr) not in stopped_msgs:
         # the radar faults if openpilot's messages are mixed with the ASCM's, others would see the counters jump
@@ -322,11 +323,8 @@ class TestAscmConnected(unittest.TestCase):
     car, CI = FakeAscm(), get_interface()
     car.settings = bytes.fromhex("80222000")  # forward collision alert only, go notifier off
     assert not car.drive(CI, 4.).carNotReady
-    car.ignition = False
-    car.drive(CI, 2.)
-    assert car.restarts == 2
     sent = [msg.dat for msg in car.sent if msg.address == 0x365]
-    assert len(sent) == 28 and set(sent) == {car.settings}
+    assert len(sent) == 14 and set(sent) == {car.settings}
 
   def test_inactive_msgs(self):
     # recorded from a 2017 Volt's ASCM right after a restart at 30 m/s
@@ -365,17 +363,39 @@ class TestAscmConnected(unittest.TestCase):
     car = FakeAscm()
     car.drive(CI, 1.5)
     assert not car.drive(CI, 5. + delay, active=True).carNotReady
-    assert car.restarts == 1 and not car.stock
+    assert not car.stock
 
-    # it's stock again, even if the car is soon turned back on
+    # it's stock again without a restart, even if the car is soon turned back on
     car.ignition = False
+    off = car.now
     car.drive(CI, 0.5, active=True)
     car.ignition = True
-    car.drive(CI, 1.5, active=True)
+    car.drive(CI, 5., active=True)
+    assert car.restarts == 1 and car.stock
+    self.check_gaps(car, off - 0.5)
+    for msg_id in STOPPED_MSGS:
+      ascm_back = min(t for t, msg, ours in car.bus if not ours and (msg.src, msg.address) == msg_id and t > off)
+      assert not any(ours and (msg.src, msg.address) == msg_id and t > off + 0.02 for t, msg, ours in car.bus)
+      assert ascm_back < off + (1.1 if msg_id[1] in (0x409, 0x40A) else 0.2)
+
+  @parameterized("fail", [0, 2, 0x40009B38, 0x40009B2C, 0x400068A0, 0x4000689C])
+  def test_ignition_off_failed(self, fail):
+    # XCP is no longer open on a bus, or rejects a write
+    CI = get_interface()
+    car = FakeAscm()
+    car.drive(CI, 5.)
+    closed = fail in car.xcp_open
+    if closed:
+      car.xcp_open[fail] = False
+    else:
+      car.fail = fail
+    car.ignition = False
+    off = car.now
+    car.drive(CI, 5.)
     assert car.restarts == 2 and car.stock
-    active = [t for t, msg, ours in car.bus if ours and msg.address == 0x2CB and msg.dat[0] & 1]
-    assert active and all(t < car.started + 0.02 for t in active)
-    self.check_fill_in(car, set())
+    if closed:
+      self.check_fill_in(car, set())
+    assert not any(ours and t > off + 0.8 for t, msg, ours in car.bus)  # before panda stops allowing it
 
   @parameterized("off_at", [0.05 * i for i in range(1, 36)])
   def test_ignition_off_while_disabling(self, off_at):

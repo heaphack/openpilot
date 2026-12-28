@@ -144,12 +144,13 @@ static bool gm_tx_hook(const CANPacket_t *msg) {
     }
   }
 
-  // AEB: block all actuation. 0x320 and 0x321 carry the same brake request, 0x2CD reduces torque
+  // AEB: block all actuation. 0x320 and 0x321 carry the same brake request, 0x325 a separate one, 0x2CD reduces torque
   const uint32_t AEB_320_COUNTER_MASK = 0x60000000U;
   const bool aeb_req = (msg->addr == 0x320U) && ((GET_BYTES_BE(msg, 0, 4) & ~AEB_320_COUNTER_MASK) != 0U);
   const bool aeb_req_2 = (msg->addr == 0x321U) && (GET_BYTES_BE(msg, 0, 2) != 0x1000U);
+  const bool aeb_req_3 = (msg->addr == 0x325U) && ((GET_BYTES_BE(msg, 2, 4) & 0x3FFFFFFEU) != 0U);
   const bool aeb_torque_req = (msg->addr == 0x2CDU) && GET_BIT(msg, 15U);
-  if (aeb_req || aeb_req_2 || aeb_torque_req) {
+  if (aeb_req || aeb_req_2 || aeb_req_3 || aeb_torque_req) {
     tx = false;
   }
 

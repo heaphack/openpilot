@@ -181,6 +181,7 @@ class TestGmAscmSafety(GmLongitudinalBase, TestGmSafetyBase):
     # AEB's first stage, braking and release, only the first stage's bit, and a torque reduction
     aeb = make(*((0x320, 2, dat) for dat in ("0d0080008000", "29009ed4612b", "4900ac1853e6", "600090006ffd", "040000000000")),
                *((0x321, 2, dat) for dat in ("2ed4d12c00", "6c1893e800", "4c18b3e800", "2000e00000")),
+               *((0x325, 2, dat) for dat in ("000044000001ffff", "000040010000ffff", "000040038003ffff", "00004000c2c3ffff")),
                (0x2CD, 0, "80aabe5540"))
 
     def allowed():

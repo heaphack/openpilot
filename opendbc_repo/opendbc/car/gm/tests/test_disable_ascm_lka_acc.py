@@ -236,6 +236,7 @@ class TestDisableAscmLkaAcc(unittest.TestCase):
     assert car.run()
     car.sleep(0.1)
     assert {msg for msg in MSGS if not car.sends(msg)} == STOPPED_MSGS
+    assert car.restarts == 1
 
   @parameterized("addr", [0x400093E8, 0x400093EC])
   def test_stored_values(self, addr):
@@ -378,6 +379,51 @@ class TestAscmConnected(unittest.TestCase):
       assert not any(ours and (msg.src, msg.address) == msg_id and t > off + 0.02 for t, msg, ours in car.bus)
       assert ascm_back < off + (1.1 if msg_id[1] in (0x409, 0x40A) else 0.2)
 
+  @parameterized("delay", [0.007 * i for i in range(30)])
+  def test_car_soon_on_again(self, delay):
+    car = FakeAscm()
+    CI = get_interface()
+    car.drive(CI, 2.)
+    car.ignition = False
+    car.drive(CI, 0.85)
+    car.sleep(5. + delay)
+    assert car.stock
+
+    # not restarted, so the settings the driver has changed aren't lost
+    car.ignition = True
+    car.sent.clear()
+    on = car.now
+    assert not car.drive(get_interface(), 5.).carNotReady
+    assert car.restarts == 1
+    assert {msg for msg in MSGS if not car.sends(msg)} == STOPPED_MSGS
+    assert {(msg.src, msg.address) for msg in car.sent} == STOPPED_MSGS | {(0, 0x24B), (0, 0x6F2), (2, 0x6F2)}
+    self.check_gaps(car, on - 0.5)
+    for msg_id in STOPPED_MSGS:
+      times = {ours: [t for t, msg, o in car.bus if o == ours and (msg.src, msg.address) == msg_id and t > on] for ours in (True, False)}
+      assert min(times[True]) > max(times[False])
+    steer_counters = [msg.dat[0] >> 4 for t, msg, _ in car.bus if (msg.src, msg.address) == (0, 0x180) and t > on]
+    assert all((b - a) % 4 == 1 for a, b in pairwise(steer_counters)), steer_counters
+
+  @parameterized("fail", [0, 2, 0x40009B38, 0x40009B2C, 0x400068A0, 0x4000689C])
+  def test_car_soon_on_again_failed(self, fail):
+    # XCP is no longer open on a bus, or rejects a write
+    car = FakeAscm()
+    CI = get_interface()
+    car.drive(CI, 2.)
+    car.ignition = False
+    car.drive(CI, 0.85)
+    car.sleep(5.)
+    car.ignition = True
+    if fail in car.xcp_open:
+      car.xcp_open[fail] = False
+    else:
+      car.fail = fail
+    on = car.now
+    assert not car.drive(get_interface(), 5.).carNotReady
+    assert car.restarts == 2
+    assert {msg for msg in MSGS if not car.sends(msg)} == STOPPED_MSGS
+    self.check_gaps(car, on - 0.5)
+
   @parameterized("fail", [0, 2, 0x40009B38, 0x40009B2C, 0x400068A0, 0x4000689C])
   def test_ignition_off_failed(self, fail):
     # XCP is no longer open on a bus, or rejects a write
@@ -431,7 +477,7 @@ class TestAscmConnected(unittest.TestCase):
     car = FakeAscm()
     car.fail = "reply"
     assert car.drive(CI, 3.5).carNotReady
-    assert car.stock and {msg.address for msg in car.sent} == {ascm.ASCM_ADDR}
+    assert car.stock and {msg.address for msg in car.sent} == {ascm.ASCM_ADDR, 0x6F2}
 
   @parameterized("fail", ["window", 0x40002818, 0x40009B38])
   def test_nothing_beside_after_failure(self, fail):

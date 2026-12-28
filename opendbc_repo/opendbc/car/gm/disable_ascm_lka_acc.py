@@ -4,7 +4,8 @@ The brake module (EBCM) takes both the ASCM's AEB and openpilot's ACC commands, 
 
 The ASCM has a transmit bit for each message in its RAM, which can be written over XCP, a memory access protocol. XCP is
 normally closed, but open for 150 ms during a restart. So openpilot restarts the ASCM and fills in for it until it's back.
-It leaves XCP open, to set the bits again when the car is turned off. Only RAM is changed: any restart makes the ASCM stock again.
+It leaves XCP open, to set the bits again when the car is turned off, and to clear them without a restart if the car is soon turned on again.
+Only RAM is changed: any restart makes the ASCM stock again.
 """
 from collections.abc import Generator
 from itertools import zip_longest
@@ -46,25 +47,35 @@ def disable_ascm_lka_acc(controller, CS) -> Generator[list[CanData] | None, None
         carlog.error("ASCM not restarted: car is off or stock ACC is active")
         return
 
-    yield from restart(CS)
-    fill_in_msgs = fill_in(controller, CS)
     try:
-      for xcp_msgs in clear_lka_acc_bits(CS):
-        yield xcp_msgs + next(fill_in_msgs, [])
-      yield from fill_in_msgs
+      # Only restart the ASCM if XCP isn't still open from the last drive: a restart loses the settings the driver has changed,
+      # the ASCM saves them when it shuts down, minutes after the car is turned off
+      try:
+        yield from write_lka_acc_bits(CS, False)
+        controller.frame = 8  # sends 0x180 in 20 ms, the EPS faults if it's too close to the ASCM's last one
+      except TimeoutError:
+        yield from disable_during_restart(controller, CS)
       while ignition(CS):
         yield None
-      # Not with a restart: the ASCM stays on for minutes, and only saves the settings the driver has changed when it shuts down
-      yield from set_lka_acc_bits(CS)
-      return
+      yield from write_lka_acc_bits(CS, True)
     except TimeoutError:
       carlog.exception("ASCM's LKA and ACC not disabled or enabled again, restarting it")
-      yield from fill_in_msgs
-
-    yield from restart(CS, tries=5)  # ASCM ignores restart requests for ~0.7 s after a restart
-    yield from fill_in(controller, CS)
+      yield from restart(CS, tries=5)  # ASCM ignores restart requests for ~0.7 s after a restart
+      yield from fill_in(controller, CS)
   except TimeoutError:
     carlog.exception("ASCM not restarted")
+
+
+def disable_during_restart(controller, CS) -> CanSendsPerLoop:
+  yield from restart(CS)
+  fill_in_msgs = fill_in(controller, CS)
+  try:
+    for xcp_msgs in clear_lka_acc_bits(CS):
+      yield xcp_msgs + next(fill_in_msgs, [])
+  except TimeoutError:
+    yield from fill_in_msgs
+    raise
+  yield from fill_in_msgs
 
 
 def ignition(CS) -> bool:
@@ -133,18 +144,19 @@ def clear_bits(CS, bus: int) -> CanSendsPerLoop:
     raise TimeoutError("ASCM is already sending")
 
 
-def set_lka_acc_bits(CS) -> CanSendsPerLoop:
+def write_lka_acc_bits(CS, enable: bool) -> CanSendsPerLoop:
+  """While the ASCM is running"""
   # Both processors at once, so other ECUs don't miss the messages
-  for can_sends in zip_longest(*(set_bits(CS, bus) for bus in LKA_ACC_BITS), fillvalue=[]):
+  for can_sends in zip_longest(*(write_bits(CS, bus, enable) for bus in LKA_ACC_BITS), fillvalue=[]):
     yield sum(can_sends, [])
 
 
-def set_bits(CS, bus: int) -> CanSendsPerLoop:
+def write_bits(CS, bus: int, enable: bool) -> CanSendsPerLoop:
   allowed, enabled, bits = LKA_ACC_BITS[bus]
   yield from read(CS, bus, allowed, len(bits))
   dat = read_data(CS, bus, len(bits))
   for addr in (allowed, enabled):
-    yield from write(CS, bus, addr, bytes(d | b for d, b in zip(dat, bits, strict=True)))
+    yield from write(CS, bus, addr, bytes(d | b if enable else d & ~b for d, b in zip(dat, bits, strict=True)))
 
 
 def read(CS, bus: int, addr: int, size: int) -> CanSendsPerLoop:

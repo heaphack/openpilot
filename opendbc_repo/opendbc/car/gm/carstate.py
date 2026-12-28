@@ -61,8 +61,8 @@ class CarState(CarStateBase):
     self.loopback_lka_steering_cmd_updated = len(loopback_cp.vl_all["ASCMLKASteeringCmd"]["RollingCounter"]) > 0
     if self.loopback_lka_steering_cmd_updated:
       self.loopback_lka_steering_cmd_ts_nanos = loopback_cp.ts_nanos["ASCMLKASteeringCmd"]["RollingCounter"]
-    self.pt_lka_steering_cmd_counter = pt_cp.vl["ASCMLKASteeringCmd"]["RollingCounter"]
     if self.CP.networkLocation == NetworkLocation.fwdCamera:
+      self.pt_lka_steering_cmd_counter = pt_cp.vl["ASCMLKASteeringCmd"]["RollingCounter"]
       self.cam_lka_steering_cmd_counter = cam_cp.vl["ASCMLKASteeringCmd"]["RollingCounter"]
 
     # This is to avoid a fault where you engage while still moving backwards after shifting to D.
@@ -146,6 +146,7 @@ class CarState(CarStateBase):
     elif self.CP.flags & GMFlags.DISABLE_ASCM_LKA_ACC:
       ret.carNotReady = not self.ascm_lka_acc_disabled
       self.can_parsers = can_parsers  # for disable_ascm_lka_acc
+      self.pt_lka_steering_cmd_counter = pt_cp.vl["ASCMLKASteeringCmd"]["RollingCounter"]
 
     if self.CP.flags & GMFlags.HAS_BSM:
       ret.leftBlindspot = pt_cp.vl["BCMBlindSpotMonitor"]["LeftBSM"] == 1
@@ -174,6 +175,7 @@ class CarState(CarStateBase):
       ]
     if CP.flags & GMFlags.DISABLE_ASCM_LKA_ACC:
       pt_messages += [
+        ("ASCMLKASteeringCmd", float('nan')),
         ("ASCM_365", float('nan')),  # pauses while the ASCM restarts
       ]
 

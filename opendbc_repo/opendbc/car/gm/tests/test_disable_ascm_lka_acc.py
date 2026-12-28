@@ -276,6 +276,14 @@ class TestAscmConnected(unittest.TestCase):
     assert car.drive(CI, 2 * car.period).carNotReady
 
   @parameterized("connected", [True, False])
+  def test_can_valid(self, connected):
+    # openpilot's CAN checks don't expect any of the ASCM's messages. They stop or pause, or it's unplugged
+    car, CI = FakeAscm(), get_interface(CAR_FW if connected else [])
+    assert not car.drive(CI, 4.).carNotReady
+    expected = {(parser.bus, addr) for parser in CI.can_parsers.values() for addr, state in parser.message_states.items() if not state.ignore_alive}
+    assert expected and not expected & set(MSGS)
+
+  @parameterized("connected", [True, False])
   def test_connected(self, connected):
     CI = get_interface(CAR_FW if connected else [])
     assert bool(CI.CP.flags & GMFlags.DISABLE_ASCM_LKA_ACC) == connected

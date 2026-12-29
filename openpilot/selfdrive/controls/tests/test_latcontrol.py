@@ -32,6 +32,14 @@ from openpilot.selfdrive.controls.lib.latcontrol_steer import DRIVER_STEER_HOLD,
 from openpilot.selfdrive.controls.controlsd import Controls
 
 
+def volt_tire_torque(x):
+  """the Volt's tire curve as fit on the 4 Nm drives, written out: Nm for a camber-adjusted load x in m/s^2, left positive"""
+  left = 1.798 * x / (1 + abs(x) / 4.134)
+  right = 1.216 * x / (1 + abs(x) / 5.492)
+  w = (1 + math.tanh(x / 0.20)) / 2
+  return w * left + (1 - w) * right
+
+
 class TestLatControl(OpenpilotTestCase):
 
   @parameterized.expand([(HONDA.HONDA_CIVIC, LatControlPID), (TOYOTA.TOYOTA_RAV4, LatControlTorque),
@@ -130,7 +138,7 @@ class TestLatControl(OpenpilotTestCase):
     m = controller.model
     roll = state.steeringRoll
     angle = math.degrees(vm.get_steer_from_curvature(0., cs.vEgo, roll))
-    ff = (m.c + m.k_la * m.a_s * math.tanh(ACCELERATION_DUE_TO_GRAVITY * math.sin(roll) / m.a_s) +
+    ff = (m.c + volt_tire_torque(ACCELERATION_DUE_TO_GRAVITY * math.sin(roll)) +
           m.Kc * math.tanh((angle - m.thc) / m.wc))
     curvature = vm.calc_curvature(math.radians(cs.steeringAngleDeg), cs.vEgo, roll)
     self.assertAlmostEqual(state.f, ff / m.steer_max_nm, places=6)
@@ -258,7 +266,7 @@ class TestLatControl(OpenpilotTestCase):
     # a 3 m/s^2 right turn banked 6.7° right side down: the bank takes 1.15 m/s^2 of it
     banked_turn, _ = aligning(-3., math.radians(6.7))
     tire_accel = -3. + ACCELERATION_DUE_TO_GRAVITY * math.sin(math.radians(6.7))
-    self.assertAlmostEqual(banked_turn, m.k_la * m.a_s * math.tanh(tire_accel / m.a_s), places=4)
+    self.assertAlmostEqual(banked_turn, volt_tire_torque(tire_accel), places=4)
     assert abs(m.k_la - 1.10 * (1 + LEAN_PER_ACCEL * ACCELERATION_DUE_TO_GRAVITY)) < 1e-12
 
   def test_steer_yaw_correction_without_gyro(self):
@@ -350,24 +358,125 @@ class TestLatControl(OpenpilotTestCase):
     assert abs(controller.tanh_ff - expected) < 1e-9
 
   def test_steer_aligning_torque_saturates(self):
-    # the feedforward's aligning torque is near linear in gentle curves and falls short of linear as the tires saturate
+    # the feedforward's aligning torque is the tire curve at the planned lateral accel, either way: more to the left than
+    # to the right at the same load, and short of each side's own slope as the tires saturate
     CarInterface = interfaces[GM.CHEVROLET_VOLT]
     CP = CarInterface.get_non_essential_params(GM.CHEVROLET_VOLT)
     VM = VehicleModel(CP)
     aligning = {}
-    for lat_accel in (0.3, 3.0):
+    for lat_accel in (-3.0, -1.0, -0.3, 0., 0.3, 1.0, 3.0):  # left positive
       controller = LatControlSteer(CP.as_reader(), CarInterface(CP), DT_CTRL)
       m = controller.model
       CS = car.CarState.new_message()
       CS.vEgo = 20
-      curvature = -lat_accel / CS.vEgo ** 2  # left
+      curvature = -lat_accel / CS.vEgo ** 2
       CS.steeringAngleDeg = math.degrees(VM.get_steer_from_curvature(-curvature, CS.vEgo, 0.))
       params = log.VehicleParameters.new_message()
       for _ in range(300):
         _, _, lac_log = controller.update(True, CS, VM, params, False, curvature, False, 0.2)
       aligning[lat_accel] = lac_log.f * m.steer_max_nm - m.c - controller.tanh_ff
-    assert abs(aligning[0.3] / (m.k_la * 0.3) - 1) < 0.01
-    assert 0.7 < aligning[3.0] / (m.k_la * 3.0) < 0.8
+      self.assertAlmostEqual(aligning[lat_accel], volt_tire_torque(lat_accel), places=5)
+    assert abs(aligning[0.]) < 1e-6
+    for lat_accel in (0.3, 1.0, 3.0):
+      assert aligning[lat_accel] > -aligning[-lat_accel] > 0.
+    assert 0.55 < aligning[3.0] / (1.798 * 3.0) < 0.6 and 0.6 < aligning[-3.0] / (1.216 * -3.0) < 0.7
+
+  def test_steer_tire_curve(self):
+    # the tire curve fit on the 4 Nm drives (volt_tire_torque above): left and right rational curves blended over
+    # 0.2 m/s^2 of load. Exactly zero at zero load, rising everywhere, and bounded by each side's k * a
+    CarInterface = interfaces[GM.CHEVROLET_VOLT]
+    CP = CarInterface.get_non_essential_params(GM.CHEVROLET_VOLT)
+    controller = LatControlSteer(CP.as_reader(), CarInterface(CP), DT_CTRL)
+    m = controller.model
+    assert (m.tire_left, m.tire_right, m.tire_blend) == ((1.798, 4.134), (1.216, 5.492), 0.20)
+    assert controller.tire_torque(0.) == (0., (1.798 + 1.216) / 2)
+    # the curve at loads on the drives, to the mNm
+    for load, torque in ((-3.0, -2.359), (-2.2, -1.910), (-1.0, -1.029), (-0.2, -0.248), (-0.1, -0.135), (0.1, 0.160),
+                         (0.2, 0.330), (1.0, 1.448), (2.2, 2.582), (3.0, 3.126)):
+      with self.subTest(load=load):
+        self.assertAlmostEqual(controller.tire_torque(load)[0], torque, places=3)
+    loads = np.linspace(-12., 12., 4801)
+    torques = np.array([controller.tire_torque(x)[0] for x in loads])
+    np.testing.assert_allclose(torques, [volt_tire_torque(x) for x in loads], rtol=0, atol=1e-12)
+    assert np.all(np.diff(torques) > 0.)
+    for load in (-1e3, -40., 40., 1e3, 1e9):
+      torque, slope = controller.tire_torque(load)
+      assert -1.216 * 5.492 < torque < 1.798 * 4.134 and torque * load > 0. and slope >= 0.
+
+  def test_steer_tire_slope_is_the_curves(self):
+    # the stiffness behind the feedback's slope scale and the driver model is the slope of that same curve, the blend's
+    # share included: against a central difference of the torque, through the blend and out to saturation. (At zero load
+    # the slope turns a corner, so the difference there is good to the step over the saturation scales.)
+    CarInterface = interfaces[GM.CHEVROLET_VOLT]
+    CP = CarInterface.get_non_essential_params(GM.CHEVROLET_VOLT)
+    VM = VehicleModel(CP)
+    controller = LatControlSteer(CP.as_reader(), CarInterface(CP), DT_CTRL)
+    m = controller.model
+    h = 1e-6
+    slopes = {}
+    for load in (*map(float, np.linspace(-0.8, 0.8, 33)), -6., -3., -1.5, -0.3, -0.2, 0., 0.15, 1.5, 3., 6.):
+      slopes[load] = controller.tire_torque(load)[1]
+      difference = (controller.tire_torque(load + h)[0] - controller.tire_torque(load - h)[0]) / (2 * h)
+      self.assertAlmostEqual(slopes[load], difference, places=6)
+      assert slopes[load] > 0.
+    # the blend's share is 0.12 Nm per m/s^2 of it at 0.15 m/s^2
+    w = (1 + math.tanh(0.15 / 0.20)) / 2
+    sides_only = w * 1.798 / (1 + 0.15 / 4.134) ** 2 + (1 - w) * 1.216 / (1 + 0.15 / 5.492) ** 2
+    assert controller.tire_torque(0.15)[1] - sides_only > 0.12
+    # each side's own slope away from the blend
+    self.assertAlmostEqual(slopes[3.], 1.798 / (1 + 3. / 4.134) ** 2, places=9)
+    self.assertAlmostEqual(slopes[-3.], 1.216 / (1 + 3. / 5.492) ** 2, places=9)
+
+    # column_stiffness adds the centering's slope to it, the same at every tire load
+    for v, angle in ((4., 40.), (12., -60.), (30., 2.)):
+      centering = controller.column_stiffness(VM, v, angle, 0.) - slopes[0.]
+      deg_per_accel = math.degrees(VM.get_steer_from_curvature(1. / v ** 2, v, 0.))
+      self.assertAlmostEqual(centering, m.Kc / m.wc / math.cosh((angle - m.thc) / m.wc) ** 2 * deg_per_accel, places=9)
+      for load in (-3., -0.2, 0.15, 3.):
+        self.assertAlmostEqual(controller.column_stiffness(VM, v, angle, load), slopes[load] + centering, places=9)
+    # the slope scale is against zero load straight ahead: full to the left of it, where the slope is steeper, and the
+    # column's ratio to the right
+    controller._apply_tune({**controller.tune_shipped, 'slope_gain': 1.0})
+    assert controller.slope_scale(VM, 30., m.thc, 0.15) == 1.0
+    ratio = controller.column_stiffness(VM, 30., m.thc, -0.3) / controller.column_stiffness(VM, 30., m.thc, 0.)
+    assert 0.7 < ratio < 0.9 and abs(controller.slope_scale(VM, 30., m.thc, -0.3) - ratio) < 1e-12
+
+  def test_steer_tire_curve_k_la_knob(self):
+    # LateralTune's k_la keeps its shipped value, range and blend, and scales the tire curve and its slope by k_la over the
+    # shipped value: the shipped controller is the curve as fit
+    CarInterface = interfaces[GM.CHEVROLET_VOLT]
+    CP = CarInterface.get_non_essential_params(GM.CHEVROLET_VOLT)
+    VM = VehicleModel(CP)
+    controller = LatControlSteer(CP.as_reader(), CarInterface(CP), DT_CTRL)
+    shipped = controller.tune_shipped['k_la']
+    assert shipped == controller.base_model.k_la == 1.10 * (1 + LEAN_PER_ACCEL * ACCELERATION_DUE_TO_GRAVITY)
+    assert controller.set_tune({'k_la': 1.3}) == {'k_la': 1.3}
+
+    CS = car.CarState.new_message(vEgo=20.)
+    lat_accel = -2.2  # a right turn
+    CS.steeringAngleDeg = math.degrees(VM.get_steer_from_curvature(lat_accel / CS.vEgo ** 2, CS.vEgo, 0.))
+    params = log.VehicleParameters.new_message()
+    def aligning(frames):
+      for _ in range(frames):
+        _, _, lac_log = controller.update(True, CS, VM, params, False, -lat_accel / CS.vEgo ** 2, False, 0.2)
+      return lac_log.f * controller.model.steer_max_nm - controller.model.c - controller.tanh_ff
+
+    half = round(TUNE_RAMP / 2 / DT_CTRL)
+    self.assertAlmostEqual(aligning(half), (1 + 1.3 / shipped) / 2 * volt_tire_torque(lat_accel), places=5)
+    self.assertAlmostEqual(aligning(half), 1.3 / shipped * volt_tire_torque(lat_accel), places=5)
+    assert controller.tuned and controller.model.k_la == 1.3
+    for load in (-2.2, -0.1, 0., 0.15, 2.2):
+      torque, slope = controller.tire_torque(load)
+      self.assertAlmostEqual(torque, 1.3 / shipped * volt_tire_torque(load), places=12)
+      difference = (controller.tire_torque(load + 1e-6)[0] - controller.tire_torque(load - 1e-6)[0]) / 2e-6
+      self.assertAlmostEqual(slope, difference, places=6)
+    self.assertAlmostEqual(controller.column_stiffness(VM, 20., 200., 0.), 1.3 / shipped * (1.798 + 1.216) / 2, places=9)
+
+    assert controller.set_tune({'k_la': 9.}) == {'k_la': 1.5} and controller.set_tune({'k_la': 0.1}) == {'k_la': 0.7}
+    assert controller.set_tune({}) == {}
+    self.assertAlmostEqual(aligning(2 * half), volt_tire_torque(lat_accel), places=5)
+    assert not controller.tuned and controller.model == controller.base_model
+    assert controller.tire_torque(lat_accel)[0] == volt_tire_torque(lat_accel)
 
   def test_steer_limited_threshold(self):
     # carOutput trails the command: a command moving at the EPS slew isn't limited by the car until carOutput falls

@@ -7,6 +7,7 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.selfdrive.ui.mici.layouts.settings.device.prime import PrimeScroller
+from openpilot.selfdrive.ui.mici.layouts.settings.device.roll_calibration import RollCalibrationButton
 from openpilot.system.ui.widgets.scroller import NavRawScrollPanel, NavScroller
 from openpilot.selfdrive.ui.mici.widgets.info import InfoLayoutMici
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigCircleButton, BigToggle, BigParamControl
@@ -164,12 +165,15 @@ class DeviceLayoutMici(NavScroller):
       params.remove("LiveTorqueParameters")
       params.remove("LiveParametersV2")
       params.remove("LiveDelay")
+      params.remove("RollMountOffsetDeg")
       params.put_bool("OnroadCycleRequested", True, block=True)
 
     reset_calibration_btn = EngagedConfirmationButton("reset calibration", "reset", gui_app.texture("icons_mici/settings/device/lkas.png", 122, 64),
                                                       reset_calibration_callback,
                                                       description="Mount the device within 4° left or right and 5° up or 9° down. openpilot calibrates " +
                                                                   "continuously; resetting is rarely needed. Resetting clears learned calibration.")
+
+    self._roll_calibration_btn = RollCalibrationButton(reset_calibration_callback)
 
     reboot_btn = EngagedConfirmationCircleButton("reboot", gui_app.texture("icons_mici/settings/device/reboot.png", 64, 70),
                                                  reboot_callback, exit_on_confirm=False)
@@ -217,6 +221,7 @@ class DeviceLayoutMici(NavScroller):
       terms_btn,
       regulatory_btn,
       reset_calibration_btn,
+      self._roll_calibration_btn,
       reboot_btn,
       self._power_off_btn,
     ])
@@ -232,6 +237,7 @@ class DeviceLayoutMici(NavScroller):
     self._metric_toggle.set_checked(ui_state.params.get_bool("IsMetric"))
     for key, item in self._param_toggles:
       item.set_checked(ui_state.params.get_bool(key))
+    self._roll_calibration_btn.refresh()
 
   def _update_state(self):
     super()._update_state()

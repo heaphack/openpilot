@@ -24,7 +24,8 @@ from openpilot.selfdrive.controls.lib.latcontrol_curvature import LatControlCurv
 from openpilot.selfdrive.controls.lib.latcontrol_torque import KP_INTERP
 from openpilot.selfdrive.controls.lib.latcontrol_steer import FEEDBACK_NM_PER_ACCEL, KP_SCALE
 from openpilot.selfdrive.controls.lib.latcontrol_steer import DRIVER_STEER_HOLD, DRIVER_TORQUE_FRICTION, FRICTION_RATE_WIDTH, LatControlSteer, \
-  SLOPE_GAIN, SLOPE_SCALE_MIN, STEER_LIMITED_LAG, TANH_SLEW_SHARE, TUNE_RAMP, TUNED_VERSION_BIT, YAW_CORRECTION_MAX, shipped_tune
+  SLOPE_GAIN, SLOPE_SCALE_MIN, STEER_LIMITED_LAG, TANH_SLEW_SHARE, TUNE_RAMP, TUNED_VERSION_BIT, YAW_CORRECTION_MAX, shipped_tune, \
+  STICK_LOCKOUT, STICK_LOCKOUT_ERROR, STICK_LOCKOUT_VERSION_BIT, STICK_MOVED, STICK_PUSH, STICK_VERSION_BIT, STICK_WAIT, StictionAssist
 from openpilot.selfdrive.controls.controlsd import Controls
 
 
@@ -271,7 +272,7 @@ class TestLatControl(OpenpilotTestCase):
       assert lat_accel > 0.1
       assert abs(with_model.p) < 0.02 and abs(with_model.error) < 0.01
       assert without.p < -0.05  # right, against the driver
-      assert with_model.version == 2 and without.version == 0
+      assert with_model.version == 2 | STICK_VERSION_BIT | STICK_LOCKOUT_VERSION_BIT and without.version == STICK_VERSION_BIT | STICK_LOCKOUT_VERSION_BIT
 
   def test_steer_driver_model_resting_hand(self):
     # a hand resting inside the column friction moves nothing: the feedback corrects as before
@@ -302,7 +303,7 @@ class TestLatControl(OpenpilotTestCase):
     controller, run = self._steer_off_center()
     shipped = shipped_tune(controller.base_model)
     _, lac_log = run(200)
-    assert lac_log.version == 0
+    assert lac_log.version == STICK_VERSION_BIT | STICK_LOCKOUT_VERSION_BIT
     applied = controller.set_tune({'kp_scale': 5., 'c': -1.2, 'bogus': 1., 'ki': 'x', 'Fc': float('nan'), 'k_la': True})
     assert applied == {'kp_scale': 2.0, 'c': -1.0}
 
@@ -311,14 +312,15 @@ class TestLatControl(OpenpilotTestCase):
     assert abs(controller.pid.k_p - 1.5 * KP_SCALE * KP_INTERP[-1]) < 1e-6 and abs(controller.model.c - (shipped['c'] - 1.0) / 2) < 1e-6
     second, lac_log = run(half)
     assert abs(controller.pid.k_p - 2.0 * KP_SCALE * KP_INTERP[-1]) < 1e-9 and controller.model.c == -1.0 and controller.model.Fc == shipped['Fc']
-    assert lac_log.version == TUNED_VERSION_BIT
+    assert lac_log.version == TUNED_VERSION_BIT | STICK_VERSION_BIT | STICK_LOCKOUT_VERSION_BIT
     steps = np.abs(np.diff(first + second))
     # both push right (the car is left of the plan): the torque moved a lot, a little at a time
     assert first[0] - second[-1] > 0.15 and max(steps) < 0.003
 
     assert controller.set_tune({}) == {}
     _, lac_log = run(2 * half)
-    assert controller.tune_values() == shipped and controller.model == controller.base_model and lac_log.version == 0
+    assert controller.tune_values() == shipped and controller.model == controller.base_model and \
+      lac_log.version == STICK_VERSION_BIT | STICK_LOCKOUT_VERSION_BIT
 
   def test_steer_tune_shipped_unchanged(self):
     # no overrides: the same torque as a controller that never saw LateralTune
@@ -382,3 +384,112 @@ class TestLatControl(OpenpilotTestCase):
         _, _, lac_log = c.update(True, CS, VM, params, False, -0.015, False, 0.2)  # the plan asks for 1.5 m/s^2
       p[gain] = (lac_log.p, c.slope_scale(VM, CS.vEgo, CS.steeringAngleDeg, -lac_log.actualLateralAccel))
     assert p[0.7][1] < 0.9 and abs(p[0.7][0] - p[0.0][0] * p[0.7][1]) < 1e-6
+
+  def _steer_stuck(self, tune, frames, offset=0.3, pressed=False, moving=False):
+    # 30 m/s on a straight plan, the car offset m/s^2 left of it, the wheel stuck where it is (or turning a step every other
+    # frame): the stiction assist's torque, frame by frame, the outputs, and the last log
+    controller, run = self._steer_off_center()
+    CS = car.CarState.new_message()
+    CS.vEgo = 30.
+    VM = VehicleModel(interfaces[GM.CHEVROLET_VOLT].get_non_essential_params(GM.CHEVROLET_VOLT))
+    CS.steeringAngleDeg = math.degrees(VM.get_steer_from_curvature(offset / CS.vEgo ** 2, CS.vEgo, 0.))
+    CS.steeringPressed = pressed
+    CS.steeringTorque = 1.5 if pressed else 0.
+    params = log.VehicleParameters.new_message()
+    if tune:
+      controller.set_tune(tune)
+      controller.tune_from, controller.tune_frames = controller.tune_to, controller.tune_ramp_frames
+      controller._apply_tune(controller.tune_to)
+    pushes, outputs = [], []
+    for k in range(frames):
+      if moving:
+        CS.steeringAngleDeg += 0.0625 * (k % 2)
+      output, _, lac_log = controller.update(True, CS, VM, params, False, 0., False, 0.2)
+      pushes.append(controller.stiction.out)
+      outputs.append(output)
+    return controller, CS, np.array(pushes), np.array(outputs), lac_log
+
+  def test_steer_stiction_assist_on_by_default(self):
+    # shipped: the push is on at STICK_PUSH. LateralTune stick_push=0 turns it off (pulses asked for, but no push to pulse)
+    controller, _, pushes, _, lac_log = self._steer_stuck(None, 300)
+    assert controller.tune_shipped['stick_push'] == STICK_PUSH > 0. and pushes[-1] == -STICK_PUSH
+    assert lac_log.version & STICK_VERSION_BIT
+    _, _, pushes, _, lac_log = self._steer_stuck({'stick_push': 0., 'stick_hz': 3.}, 300)
+    assert not np.any(pushes) and lac_log.version & (STICK_VERSION_BIT | STICK_LOCKOUT_VERSION_BIT) == 0
+
+  def test_steer_stiction_assist_pushes_a_stuck_wheel(self):
+    # the car is left of the plan (the feedback asks right): once the wheel has been still for STICK_WAIT the assist pushes
+    # right at the EPS slew up to stick_push, and the output carries exactly that on top of the controller's without it
+    controller, CS, pushes, outputs, lac_log = self._steer_stuck({'stick_push': 0.2}, 200)
+    _, _, _, shipped, _ = self._steer_stuck({'stick_push': 0.}, 200)
+    m = controller.model
+    slew = float(np.interp(CS.vEgo, m.eps_slew_bp, m.eps_slew_v)) * DT_CTRL
+    wait = round(STICK_WAIT / DT_CTRL)
+    assert not np.any(pushes[:wait - 1]) and pushes[-1] == -0.2 and np.max(np.abs(np.diff(pushes))) <= slew + 1e-9
+    assert abs((outputs[-1] - shipped[-1]) * m.steer_max_nm + 0.2) < 1e-6
+    assert lac_log.version & STICK_VERSION_BIT
+
+    # the wheel moves two steps: the push lets go, and comes back if it sticks again with the error still there
+    params = log.VehicleParameters.new_message()
+    VM = VehicleModel(interfaces[GM.CHEVROLET_VOLT].get_non_essential_params(GM.CHEVROLET_VOLT))
+    CS.steeringAngleDeg -= STICK_MOVED
+    after = []
+    for _ in range(wait + 20):
+      controller.update(True, CS, VM, params, False, 0., False, 0.2)
+      after.append(controller.stiction.out)
+    assert -0.2 < after[0] and all(b >= a for a, b in zip(after[:wait - 1], after[1:wait], strict=True)) and after[wait - 2] > -0.1
+    assert after[-1] == -0.2
+
+  def test_steer_stiction_assist_pwm(self):
+    # stick_hz: pulses while the wheel stays stuck, each held for a share of its period that grows with the error
+    duty = {}
+    for offset in (0.1, 0.18):
+      _, _, pushes, _, _ = self._steer_stuck({'stick_push': 0.2, 'stick_hz': 2.}, 500, offset=offset)
+      held = pushes[100:]
+      rising = np.sum((held[1:] < -0.19) & (held[:-1] >= -0.19))
+      assert 7 <= rising <= 9 and held.min() >= -0.2 - 1e-9 and held.max() > -0.01
+      duty[offset] = np.mean(held < -0.1)
+    assert 0.3 < duty[0.1] < duty[0.18] < 0.95
+
+  def test_steer_stiction_assist_waits_for_a_stuck_wheel(self):
+    # no push while the driver steers, or while the wheel is turning anyway
+    for kw in ({'pressed': True}, {'moving': True}):
+      _, _, pushes, _, _ = self._steer_stuck({'stick_push': 0.4, 'stick_hz': 3.}, 300, **kw)
+      assert not np.any(pushes), kw
+
+  def _assist_reversal(self, lockout, reversal_error, gap):
+    # a push to the left frees the wheel; gap s after it started, the error asks for the right with reversal_error.
+    # Returns how long after that the assist starts its push to the right (None: not within 3 s)
+    a, dt, slew = StictionAssist(DT_CTRL), DT_CTRL, 6.
+    angle, t, started = 0., 0., None
+    for k in range(round((gap + 3.) / dt)):
+      t = k * dt
+      if 0.4 <= t < 0.45:
+        angle += STICK_MOVED   # the first push frees the wheel
+      error = 0.1 if t < gap else -reversal_error
+      a.update(True, 0.2, 0., error, angle, slew, lockout)
+      if t >= gap and a.dir < 0. and started is None:
+        started = t - gap
+    return started
+
+  def test_steer_stiction_lockout_on_by_default(self):
+    # shipped: the lockout on at STICK_LOCKOUT; stick_lockout=0 turns it off, and then a reversal right after a push gets its
+    # push once the wheel has been still STICK_WAIT
+    controller, _, _, _, lac_log = self._steer_stuck(None, 100)
+    assert controller.tune_shipped['stick_lockout'] == STICK_LOCKOUT > 0. and lac_log.version & STICK_LOCKOUT_VERSION_BIT
+    controller, _, _, _, lac_log = self._steer_stuck({'stick_lockout': 0.}, 100)
+    assert controller.stick_lockout == 0. and lac_log.version & STICK_LOCKOUT_VERSION_BIT == 0
+    assert self._assist_reversal(0., 0.06, 0.6) < STICK_WAIT + 0.05
+
+  def test_steer_stiction_lockout(self):
+    # with stick_lockout, a small reversal within the window waits for it to end; a large one doesn't; the same direction
+    # again isn't held up; LateralTune sets it and the version bit shows it
+    started = self._assist_reversal(1.5, 0.06, 0.6)   # the first push started after STICK_WAIT, so the window ends 1.15 s in
+    assert started is not None and abs(started - (STICK_WAIT + 1.5 - 0.6)) < 0.05
+    assert self._assist_reversal(1.5, STICK_LOCKOUT_ERROR + 0.02, 0.6) < STICK_WAIT + 0.05
+    a = StictionAssist(DT_CTRL)
+    a.last_dir, a.since_push = 1., 0.2
+    assert not a.locked_out(0.06, 1.5) and a.locked_out(-0.06, 1.5) and not a.locked_out(-0.06, 0.)
+    controller, _, _, _, lac_log = self._steer_stuck({'stick_lockout': 1.5}, 100)
+    assert controller.stick_lockout == 1.5 and lac_log.version & STICK_LOCKOUT_VERSION_BIT
+    assert controller.set_tune({'stick_lockout': 9.})['stick_lockout'] == 3.0

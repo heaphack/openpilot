@@ -62,10 +62,9 @@ def create_acc_powertrain_command(packer, bus, axle_torque_cmd, idx, powertrain_
   }
 
   dat = packer.make_can_msg("ACCPowertrainCmd", bus, values)[1]
-  values["ACCPowertrainChecksum"] = ((1 - powertrain_acc_active) << 24) | \
-                               (((0xff - dat[1]) & 0xff) << 16) | \
-                               (((0xff - dat[2]) & 0xff) << 8) | \
-                               ((0x100 - dat[3] - idx) & 0xff)
+  counter = (dat[0] >> 6) & 3
+  protected = ((dat[0] & 1) << 24) | int.from_bytes(dat[1:4], "big")
+  values["ACCPowertrainChecksum"] = (-(protected + counter)) & 0x1FFFFFF
 
   return packer.make_can_msg("ACCPowertrainCmd", bus, values)
 

@@ -478,6 +478,15 @@ class TestVoltCreepCAN(unittest.TestCase):
       self.assertEqual(raw - 0x1000 if raw >= 0x800 else raw, counts)
       self.assertEqual(int.from_bytes(data[2:4], "big"), (0x10000 - (0xa << 12) - raw - 2) & 0xffff)
 
+  def test_powertrain_checksum_carries_like_the_stock_ascm(self):
+    # 25 bits: the ACC-active bit, the torque bytes and the counter add up to zero with the checksum
+    for torque in np.arange(-650., 1018., 0.125):
+      for idx in range(4):
+        for active in (0, 1):
+          data = gmcan.create_acc_powertrain_command(self.controller.packer_pt, CanBus.POWERTRAIN, float(torque), idx, active, 0)[1]
+          protected = ((data[0] & 1) << 24) | int.from_bytes(data[1:4], "big")
+          self.assertEqual((protected + idx + int.from_bytes(data[4:8], "big")) & 0x1FFFFFF, 0, data.hex())
+
   def test_legacy_lookup_matches_upstream_brake_frames(self):
     # Exercise the controller's mode selection as well as its magnitude. Zero rounded counts must be idle.
     for car, network in ((CAR.CHEVROLET_VOLT, "gateway"), (CAR.CADILLAC_ATS, "gateway"),

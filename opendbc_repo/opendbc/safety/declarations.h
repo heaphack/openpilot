@@ -322,6 +322,8 @@ typedef struct {
 
   RxStatus rx_status[MAX_RX_CHECKS];  // dynamic state of current_safety_config.rx_checks
 
+  uint32_t gm_ts_ignition_on;
+
   uint32_t honda_brake;
   bool honda_brake_switch_prev;
   bool honda_fwd_brake;
@@ -356,6 +358,7 @@ typedef struct {
   const LongitudinalLimits *gm_long_limits;
   bool gm_pcm_cruise;
   bool gm_volt_4nm;
+  bool gm_disable_ascm_lka_acc;
 
   bool honda_alt_brake_msg;
   bool honda_bosch_long;

@@ -38,6 +38,9 @@ class CarState(CarStateBase):
     self.axle_torque_max = 0.
     self.axle_torque_min_valid = False
 
+    self.ascm_lka_acc_disabled = False
+    self.can_packets = []  # raw, for the ASCM's replies in disable_ascm_lka_acc
+
   def update_button_enable(self, buttonEvents: list[structs.CarState.ButtonEvent]):
     if not self.CP.pcmCruise:
       for b in buttonEvents:
@@ -159,6 +162,10 @@ class CarState(CarStateBase):
 
       if self.CP.carFingerprint not in SDGM_CAR:
         ret.stockAeb = cam_cp.vl["AEBCmd"]["AEBCmdActive"] != 0
+    elif self.CP.flags & GMFlags.DISABLE_ASCM_LKA_ACC:
+      ret.carNotReady = not self.ascm_lka_acc_disabled
+      self.can_parsers = can_parsers  # for disable_ascm_lka_acc
+      self.pt_lka_steering_cmd_counter = pt_cp.vl["ASCMLKASteeringCmd"]["RollingCounter"]
 
     if self.CP.flags & GMFlags.HAS_BSM:
       ret.leftBlindspot = pt_cp.vl["BCMBlindSpotMonitor"]["LeftBSM"] == 1
@@ -188,6 +195,11 @@ class CarState(CarStateBase):
     if CP.flags & GMFlags.ASCM_LONG:
       pt_messages += [
         ("HPCMAxleTorqueLimits", 40),
+      ]
+    if CP.flags & GMFlags.DISABLE_ASCM_LKA_ACC:
+      pt_messages += [
+        ("ASCMLKASteeringCmd", float('nan')),
+        ("ASCM_365", float('nan')),  # pauses while the ASCM restarts
       ]
 
     loopback_messages = [

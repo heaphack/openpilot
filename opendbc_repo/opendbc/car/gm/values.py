@@ -169,6 +169,7 @@ class LongOwner(IntEnum):
 class GMFlags(IntFlag):
   # Detected flags
   HAS_BSM = 1  # blind spot monitoring
+  DISABLE_ASCM_LKA_ACC = 2  # openpilot updates the ASCM's calibration in RAM to disable LKA and ACC messages, all others remain active
 
   # Static flags
   # Two-owner longitudinal allocation: a vehicle-model torque feedforward to the powertrain, a signed
@@ -181,6 +182,7 @@ class GMSafetyFlags(IntFlag):
   HW_CAM = 1
   HW_CAM_LONG = 2
   EV = 4
+  DISABLE_ASCM_LKA_ACC = 8
   VOLT_4NM = 32
 
 

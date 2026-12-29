@@ -6,7 +6,8 @@ from opendbc.car.lateral import apply_driver_steer_torque_limits
 from opendbc.car.common.filter_simple import FirstOrderFilter
 from opendbc.car.gm import gmcan
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.gm.values import CAR, DBC, CanBus, CarControllerParams, CruiseButtons, LongOwner
+from opendbc.car.gm.disable_ascm_lka_acc import disable_ascm_lka_acc
+from opendbc.car.gm.values import CAR, DBC, CanBus, CarControllerParams, CruiseButtons, GMFlags, LongOwner
 from opendbc.car.interfaces import CarControllerBase
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
@@ -34,6 +35,10 @@ class CarController(CarControllerBase):
 
     self.lka_steering_cmd_counter = 0
     self.lka_icon_status_last = (False, False)
+
+    # The ASCM still feeds the radar if only its LKA and ACC are disabled. If it's unplugged, openpilot has to
+    self.radar_needs_msgs = not self.CP.radarUnavailable and not self.CP.flags & GMFlags.DISABLE_ASCM_LKA_ACC
+    self.disable_steps = None
 
     self.params = CarControllerParams(self.CP)
 
@@ -207,6 +212,13 @@ class CarController(CarControllerBase):
 
     self.lka_steering_cmd_counter += 1 if CS.loopback_lka_steering_cmd_updated else 0
 
+    if self.CP.flags & GMFlags.DISABLE_ASCM_LKA_ACC:
+      self.disable_steps = self.disable_steps or disable_ascm_lka_acc(self, CS)
+      ascm_sends = next(self.disable_steps, [])
+      CS.ascm_lka_acc_disabled = ascm_sends is None
+      if not CS.ascm_lka_acc_disabled:
+        return structs.CarControl.Actuators(), ascm_sends
+
     # Avoid GM EPS faults when transmitting messages too close together: skip this transmit if we
     # received the ASCMLKASteeringCmd loopback confirmation too recently
     # Not on the Volt. It commands at 50 Hz, where waiting for the loopback to age put 7% of commands off by a
@@ -249,7 +261,7 @@ class CarController(CarControllerBase):
 
       # Radar needs to know current speed and yaw rate (50hz),
       # and that ADAS is alive (10hz)
-      if not self.CP.radarUnavailable:
+      if self.radar_needs_msgs:
         tt = self.frame * DT_CTRL
         time_and_headlights_step = 10
         if self.frame % time_and_headlights_step == 0:

@@ -52,6 +52,31 @@ def create_adas_keepalive(bus):
   return [CanData(0x409, dat, bus), CanData(0x40a, dat, bus)]
 
 
+def create_ascm_status(packer, bus, settings):
+  # The driver's settings stored in the ASCM, and no vehicle ahead
+  return [packer.make_can_msg("ASCM_365", bus, settings),
+          packer.make_can_msg("ASCM_510", bus, {"VehicleAheadState": 0})]
+
+
+def create_aeb_torque_reduction_request(packer, bus, torque, idx, active):
+  values = {
+    "RollingCounter": idx,
+    "AEBTorqueReductionActive": active,
+    "AEBTorqueReductionTarget": torque,
+  }
+
+  dat = packer.make_can_msg("ASCM_2CD", bus, values)[1]
+  values["AEBTorqueReductionChecksum"] = -(idx + int.from_bytes(dat[1:3], "big")) & 0xffff
+
+  return packer.make_can_msg("ASCM_2CD", bus, values)
+
+
+def create_inactive_aeb_commands(packer, bus, idx):
+  return [packer.make_can_msg("AEBCmd", bus, {"RollingCounter": idx, "AEBChecksum": -idx & 0xffff}),
+          packer.make_can_msg("AEBCmdRedundant", bus, {"RollingCounter": idx, "AEBNoRequest": 1, "AEBChecksum": -(idx + 0x1000) & 0xffff}),
+          packer.make_can_msg("ASCM_325", bus, {"RollingCounter": idx, "Checksum": -idx & 0x1ffff})]
+
+
 def create_acc_powertrain_command(packer, bus, axle_torque_cmd, idx, powertrain_acc_active, at_full_stop):
   values = {
     "ACCActive": powertrain_acc_active,

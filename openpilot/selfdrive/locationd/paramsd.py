@@ -6,6 +6,7 @@ import capnp
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
 from opendbc.car.structs import car
+from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.selfdrive.locationd.models.car_kf import CarKalman, ObservationKind, States
@@ -18,6 +19,7 @@ ROLL_MAX_DELTA = np.radians(20.0) * DT_MDL  # 20deg in 1 second is well within c
 ROLL_MIN, ROLL_MAX = np.radians(-10), np.radians(10)
 ROLL_LOWERED_MAX = np.radians(8)
 ROLL_STD_MAX = np.radians(1.5)
+ROLL_RC = 0.15  # [s]
 LATERAL_ACC_SENSOR_THRESHOLD = 4.0
 OFFSET_MAX = 10.0
 OFFSET_LOWERED_MAX = 8.0
@@ -50,6 +52,7 @@ class VehicleParamsLearner:
     self.observed_speed = 0.0
     self.observed_yaw_rate = 0.0
     self.observed_roll = 0.0
+    self.road_roll = FirstOrderFilter(0.0, ROLL_RC, DT_MDL, initialized=False)
 
     self.avg_offset_valid = True
     self.total_offset_valid = True
@@ -90,6 +93,10 @@ class VehicleParamsLearner:
         roll = 0.0
         roll_std = np.radians(10.0)
       self.observed_roll = np.clip(roll, self.observed_roll - ROLL_MAX_DELTA, self.observed_roll + ROLL_MAX_DELTA)
+
+      # Road roll is measured, not learned, so it doesn't pause with the learned parameters
+      if roll_valid and msg.posenetOK:
+        self.road_roll.update(roll)
 
       if self.active:
         if msg.posenetOK:
@@ -143,7 +150,7 @@ class VehicleParamsLearner:
                                 self.avg_angle_offset - MAX_ANGLE_OFFSET_DELTA, self.avg_angle_offset + MAX_ANGLE_OFFSET_DELTA)
     self.angle_offset = np.clip(np.degrees(x[States.ANGLE_OFFSET].item() + x[States.ANGLE_OFFSET_FAST].item()),
                         self.angle_offset - MAX_ANGLE_OFFSET_DELTA, self.angle_offset + MAX_ANGLE_OFFSET_DELTA)
-    self.roll = np.clip(float(x[States.ROAD_ROLL].item()), self.roll - ROLL_MAX_DELTA, self.roll + ROLL_MAX_DELTA)
+    self.roll = np.clip(self.road_roll.x, self.roll - ROLL_MAX_DELTA, self.roll + ROLL_MAX_DELTA)
     roll_std = float(P[States.ROAD_ROLL].item())
     if self.active and self.observed_speed > LOW_ACTIVE_SPEED:
       # Account for the opposite signs of the yaw rates

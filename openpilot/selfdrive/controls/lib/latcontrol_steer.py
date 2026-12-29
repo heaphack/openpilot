@@ -14,10 +14,14 @@ from openpilot.selfdrive.controls.lib.latcontrol_torque import INTERP_SPEEDS, KP
 
 # This controller commands the torque the steering column needs, from a model of the column identified from drives:
 #
-#   LKA torque = k_la * a_s * tanh(lateral accel / a_s)              tire aligning torque, saturating with grip
-#              + k_roll * g * roll + c                               road roll, offset
-#              + Kc * tanh((angle - thc) / wc)                       rack centering (geometry + EPS active return)
-#              + b * steering rate + Fc * tanh(steering rate / w)    damping and friction
+#   LKA torque = k_la * a_s * tanh((lateral accel + g * sin(camber)) / a_s)   tire aligning torque, saturating with grip
+#              + c                                                            offset
+#              + Kc * tanh((angle - thc) / wc)                                rack centering (geometry + EPS active return)
+#              + b * steering rate + Fc * tanh(steering rate / w)             damping and friction
+#
+# The tires push sideways with the turn's lateral accel and against the road's camber together: gravity along a banked
+# road loads them like a turn does, and they saturate on the total. The camber comes from the device's roll with the
+# body's lean taken out (see LEAN_PER_ACCEL).
 #
 # The feedforward applies that model to the planned path, so the wheel gets the torque to turn in, overcome friction
 # and hold against the centering torque without waiting for an error. Feedback is LatControlTorque's: a delay-aligned
@@ -72,6 +76,14 @@ YAW_CORRECTION_TAU = 1.0
 YAW_MIN_SPEED = 5.0
 YAW_CORRECTION_MAX = 0.5  # m/s^2, ~5x what the drives needed: bounds a biased or failing gyro
 ROAD_ROLL_TAU = 0.20  # s, about the lag of paramsd on the Volt logs
+ROAD_ROLL_MAX = math.radians(10.)
+# Road camber from the device's roll. The body leans away from the sideways force the tires push with: outward in a
+# turn, and downhill on a banked road whether the car moves or not. The device reads the camber plus that lean,
+#   roll = camber + LEAN_PER_ACCEL * (turning accel + g * camber),  turning accel = speed * yaw rate (left positive),
+# so camber = (roll - LEAN_PER_ACCEL * turning accel) / (1 + LEAN_PER_ACCEL * g). Measured on route 0000011b's cloverleaf
+# ramp, a 26 mph pass against one that nearly stopped at the same place: 0.43 deg per m/s^2. The device's mount offset
+# stays in (c absorbs it). Set here for the Volt while it is tested; upstream it belongs with the vehicle's parameters
+LEAN_PER_ACCEL = 0.00756  # rad of body roll per m/s^2 the tires push with
 RATE_FILTER_TAU = 0.2
 FRICTION_RATE_WIDTH = 3.0  # deg/s
 TANH_SLEW_SHARE = 0.5  # of the EPS slew, for the centering and friction terms
@@ -113,8 +125,8 @@ STICK_LOCKOUT_ERROR = 0.10  # m/s^2
 STICK_LOCKOUT_VERSION_BIT = 16  # set in torqueState.version while the lockout and the push are both on
 
 # Live tuning on a tuning drive (the LateralTune param, set with tools/lateral_tune.py): these knobs, held to these
-# ranges, blend in over TUNE_RAMP from the values in use, so a change never steps the torque. k_la sets k_roll with it
-# (road roll loads the tires like lateral accel). The EPS limits, the torque ceiling and the panda's checks stay as they are
+# ranges, blend in over TUNE_RAMP from the values in use, so a change never steps the torque. k_la carries the road camber
+# with it (camber loads the tires like lateral accel). The EPS limits, the torque ceiling and the panda's checks stay as they are
 TUNE_RAMP = 2.0  # s
 TUNE_LIMITS = {
   'kp_scale': (0.5, 2.0),  # x the feedback's proportional gain at every speed
@@ -136,9 +148,8 @@ TUNED_VERSION_BIT = 4  # set in torqueState.version while LateralTune differs fr
 
 @dataclass(frozen=True)
 class ColumnModel:
-  k_la: float     # Nm per m/s^2
+  k_la: float     # Nm per m/s^2 the tires push with (turn and road camber)
   a_s: float      # m/s^2, scale of the aligning torque saturation
-  k_roll: float   # Nm per m/s^2 of g * roll
   c: float        # Nm
   Kc: float       # Nm
   wc: float       # deg
@@ -151,15 +162,18 @@ class ColumnModel:
 
 
 # identified from Volt drives: the torque the engaged, hands-off controller applied, against the feedforward's own inputs
-# (planned lateral accel, planned steering angle and rate), on routes 0c-66 (2026-10), checked route by route. Road roll
-# loads the tires like lateral accel, so k_roll = k_la; damping didn't show beyond the friction term, so b = 0. c also
+# (planned lateral accel, planned steering angle and rate), on routes 0c-66 (2026-10), checked route by route. The fit had
+# road roll loading the tires like lateral accel at the same 1.10 Nm per m/s^2, with the device's roll (through paramsd)
+# as the road's, the body's lean included. Written with the camber, that fit is 1.10 * (1 + LEAN_PER_ACCEL * g) = 1.18 on
+# the tires' total wherever the aligning torque is linear. Damping didn't show beyond the friction term, so b = 0. c also
 # absorbs the roll bias of how the device is mounted, and thc moves with the alignment. The aligning torque falls below
 # linear from ~1.5 m/s^2 (0.3 Nm short at 2-2.5, 1 Nm at 3-4), the same with the driver's torque doing the steering in
 # manual driving, so it is the tires, not the controller; a_s fits both. The EPS slew is from its firmware (at a 100 Hz
 # tick)
 STEER_MODELS = {
-  "CHEVROLET_VOLT": ColumnModel(k_la=1.10, a_s=3.0, k_roll=1.10, c=-0.644, Kc=0.605, wc=5.0, thc=-0.5, b=0.0, Fc=0.364,
-                                 steer_max_nm=4.0, eps_slew_bp=(16.68, 50.03), eps_slew_v=(8.0, 2.4)),
+  "CHEVROLET_VOLT": ColumnModel(k_la=1.10 * (1. + LEAN_PER_ACCEL * ACCELERATION_DUE_TO_GRAVITY), a_s=3.0, c=-0.644, Kc=0.605,
+                                 wc=5.0, thc=-0.5, b=0.0, Fc=0.364, steer_max_nm=4.0, eps_slew_bp=(16.68, 50.03),
+                                 eps_slew_v=(8.0, 2.4)),
 }
 
 
@@ -258,14 +272,19 @@ class LatControlSteer(LatControl):
     self.yaw_rate = yaw_rate
 
   def update_road_roll(self, motion, CS, initial_roll):
-    """Update the column model's roll from a fresh device-frame orientation, including in tight turns."""
+    """Update the column model's road camber from a fresh device-frame orientation and the yaw rate from the same
+    sample (update_yaw_rate first), including in tight turns. See LEAN_PER_ACCEL."""
     orientation = motion.orientationNED
     if not (motion.inputsOK and motion.sensorsOK and motion.posenetOK and orientation.valid):
       return
     std = math.radians(1.) if math.isnan(orientation.xStd) else orientation.xStd
-    if not (abs(orientation.x) < math.radians(10.) and 0. <= std < math.radians(1.5)):
+    if not (abs(orientation.x) < ROAD_ROLL_MAX and 0. <= std < math.radians(1.5)):
       return
-    if not (CS.vEgo > 1. and CS.gearShifter != car.CarState.GearShifter.reverse and motion.timestamp > self.roll_timestamp):
+    if not (math.isfinite(CS.vEgo) and CS.vEgo > 1. and CS.gearShifter != car.CarState.GearShifter.reverse and
+            motion.timestamp > self.roll_timestamp):
+      return
+    # Without the yaw rate the turn's lean can't be taken out: hold.
+    if not (motion.angularVelocityDevice.valid and self.yaw_rate is not None and math.isfinite(self.yaw_rate)):
       return
 
     # Cap recovery after a gap at one deviceMotion interval.
@@ -274,9 +293,14 @@ class LatControlSteer(LatControl):
     if self.road_roll is None:
       self.road_roll = initial_roll if math.isfinite(initial_roll) else 0.
 
+    # Roll is right side down and the turn left positive: a left turn leans the body right, raising the roll.
+    turning_accel = CS.vEgo * self.yaw_rate
+    camber = (orientation.x - LEAN_PER_ACCEL * turning_accel) / (1. + LEAN_PER_ACCEL * ACCELERATION_DUE_TO_GRAVITY)
+    camber = float(np.clip(camber, -ROAD_ROLL_MAX, ROAD_ROLL_MAX))
+
     gain = dt / (ROAD_ROLL_TAU + dt)
     max_step = math.radians(20.) * dt
-    self.road_roll += float(np.clip(gain * (orientation.x - self.road_roll), -max_step, max_step))
+    self.road_roll += float(np.clip(gain * (camber - self.road_roll), -max_step, max_step))
 
   def update_torque_parameters(self, latAccelFactor, latAccelOffset, friction):
     pass
@@ -304,8 +328,7 @@ class LatControlSteer(LatControl):
 
   def _apply_tune(self, values):
     m = self.base_model
-    self.model = replace(m, k_la=values['k_la'], k_roll=m.k_roll * (values['k_la'] / m.k_la), c=values['c'], Kc=values['Kc'],
-                         thc=values['thc'], Fc=values['Fc'])
+    self.model = replace(m, k_la=values['k_la'], c=values['c'], Kc=values['Kc'], thc=values['thc'], Fc=values['Fc'])
     self.kp_scale, self.ki = values['kp_scale'], values['ki']
     # the integrator keeps what it has summed, so a new KI changes how fast it moves, not where it is
     self.pid._k_p = (INTERP_SPEEDS, [k * KP_SCALE * self.kp_scale for k in KP_INTERP])
@@ -321,19 +344,20 @@ class LatControlSteer(LatControl):
     m = self.model
     return float(np.interp(v, m.eps_slew_bp, m.eps_slew_v)) * STEER_LIMITED_LAG / m.steer_max_nm + 0.01
 
-  def column_stiffness(self, VM, v, angle, lateral_accel):
-    """Nm of column torque per m/s^2 of lateral accel here: the tires' aligning torque, and the rack centering over the
-    steering angle that lateral accel takes at this speed"""
+  def column_stiffness(self, VM, v, angle, tire_accel):
+    """Nm of column torque per m/s^2 of lateral accel here: the tires' aligning torque where they push with tire_accel
+    (the turn and the road camber), and the rack centering over the steering angle that lateral accel takes at this speed"""
     m = self.model
     u = max(v, 1.)
     deg_per_accel = math.degrees(VM.get_steer_from_curvature(1. / u ** 2, u, 0.))
-    return m.k_la / math.cosh(lateral_accel / m.a_s) ** 2 + m.Kc / m.wc / math.cosh((angle - m.thc) / m.wc) ** 2 * deg_per_accel
+    return m.k_la / math.cosh(tire_accel / m.a_s) ** 2 + m.Kc / m.wc / math.cosh((angle - m.thc) / m.wc) ** 2 * deg_per_accel
 
-  def slope_scale(self, VM, v, angle, lateral_accel):
-    """what the feedback is scaled by here: the column's slope against straight ahead at this speed, to the power slope_gain"""
+  def slope_scale(self, VM, v, angle, tire_accel):
+    """what the feedback is scaled by here: the column's slope against straight ahead on a level road at this speed, to the
+    power slope_gain"""
     if self.slope_gain <= 0.:
       return 1.
-    ratio = self.column_stiffness(VM, v, angle, lateral_accel) / self.column_stiffness(VM, v, self.model.thc, 0.)
+    ratio = self.column_stiffness(VM, v, angle, tire_accel) / self.column_stiffness(VM, v, self.model.thc, 0.)
     return max(min(ratio, 1.) ** self.slope_gain, SLOPE_SCALE_MIN)
 
   def measured_curvature(self, CS, VM, angle_offset_deg, roll):
@@ -364,10 +388,13 @@ class LatControlSteer(LatControl):
     delay_frames = int(np.clip(lat_delay / self.dt + 1, 1, len(self.lat_accel_request_buffer)))
     expected_lateral_accel = self.lat_accel_request_buffer[-delay_frames]
     measured_lateral_accel = self.measured_curvature(CS, VM, params.angleOffsetDeg, roll) * v ** 2
+    # gravity along the road's camber, which the tires push against as they do a turn's lateral accel
+    camber_accel = ACCELERATION_DUE_TO_GRAVITY * math.sin(roll)
     if self.driver_model:
       # the driver's torque past the column friction, as the wheel and the car follow it (left positive like ours)
       self.driver_torque.update(math.copysign(max(abs(CS.steeringTorque) - DRIVER_TORQUE_FRICTION, 0.), CS.steeringTorque))
-      expected_lateral_accel += self.driver_torque.x / self.column_stiffness(VM, v, CS.steeringAngleDeg, measured_lateral_accel)
+      expected_lateral_accel += self.driver_torque.x / self.column_stiffness(VM, v, CS.steeringAngleDeg,
+                                                                            measured_lateral_accel + camber_accel)
     error = expected_lateral_accel - measured_lateral_accel
 
     angle_desired = math.degrees(VM.get_steer_from_curvature(desired_curvature_left, v, roll)) + params.angleOffsetDeg
@@ -382,8 +409,7 @@ class LatControlSteer(LatControl):
       self.tanh_ff += float(np.clip(tanh_ff - self.tanh_ff, -max_step, max_step))
     else:
       self.tanh_ff = tanh_ff
-    ff = (m.k_la * m.a_s * math.tanh(desired_lateral_accel / m.a_s) + m.k_roll * ACCELERATION_DUE_TO_GRAVITY * roll + m.c +
-          m.b * rate_desired + self.tanh_ff)
+    ff = m.k_la * m.a_s * math.tanh((desired_lateral_accel + camber_accel) / m.a_s) + m.c + m.b * rate_desired + self.tanh_ff
 
     # the direction the driver steers (their torque, left positive like ours), for DRIVER_STEER_HOLD after a press
     if CS.steeringPressed:
@@ -393,7 +419,7 @@ class LatControlSteer(LatControl):
     driver_steering = self.driver_steer_time < DRIVER_STEER_HOLD
     if not self.driver_model and driver_steering and error * self.driver_steer_dir < 0.:
       error *= KP_INTERP[-1] / float(np.interp(v, INTERP_SPEEDS, KP_INTERP))
-    error *= self.slope_scale(VM, v, CS.steeringAngleDeg, measured_lateral_accel)
+    error *= self.slope_scale(VM, v, CS.steeringAngleDeg, measured_lateral_accel + camber_accel)
     # a stuck wheel gets a push the way the feedback asks (LateralTune stick_push=0 turns it off), in the feedforward so the
     # PID's anti-windup counts it
     ff += self.stiction.update(active and not driver_steering and v >= STICK_MIN_SPEED, self.stick_push, self.stick_hz, error,

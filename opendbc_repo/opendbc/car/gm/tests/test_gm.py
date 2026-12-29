@@ -81,6 +81,13 @@ class TestGMLowSpeedAlert(unittest.TestCase):
         self.assertEqual(state.steerFaultPermanent, status == 3)
 
 
+class TestGMEnableSpeed(unittest.TestCase):
+  def test_only_the_volt_engages_from_3_mph(self):
+    for car in (CAR.CHEVROLET_VOLT, CAR.CHEVROLET_MALIBU, CAR.CADILLAC_ATS):
+      cp = CarInterface.get_params(car, gen_empty_fingerprint(), [], False, False, False)
+      self.assertAlmostEqual(cp.minEnableSpeed, (3 if car == CAR.CHEVROLET_VOLT else 18) * CV.MPH_TO_MS, places=5)
+
+
 class TestVoltSteerCommand(unittest.TestCase):
   # openpilot sees its own steering command on the bus about 8 ms after sending it (hewers/opendbc 9b7efe7)
   LOOPBACK_DELAY_NS = 8_000_000

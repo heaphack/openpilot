@@ -142,6 +142,7 @@ class CarInterface(CarInterfaceBase):
     if candidate == CAR.CHEVROLET_VOLT:
       ret.minSteerSpeed = 0.
       ret.safetyConfigs[0].safetyParam |= GMSafetyFlags.VOLT_4NM.value
+      ret.minEnableSpeed = 3 * CV.MPH_TO_MS
       # openpilot resumes from an ACC standstill on its own (see CarController), so no resume-required alert
       ret.autoResumeSng = ret.openpilotLongitudinalControl
 

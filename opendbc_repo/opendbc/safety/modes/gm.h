@@ -79,13 +79,18 @@ static void gm_rx_hook(const CANPacket_t *msg) {
 }
 
 static bool gm_tx_hook(const CANPacket_t *msg) {
+  // Volt (GM_PARAM_VOLT_4NM) commands at 50 Hz with a speed-scheduled rise that peaks at 10 Nm/s, 20 counts per
+  // command (CarControllerParams.VOLT_STEER_SLEW_V). Panda has no vehicle speed here, so it guards the peak only.
+  // max_rate_down is the least the command must fall per message while the driver overrides; the sender falls by
+  // this much then (STEER_DELTA_DOWN_OVERRIDE) and by its speed schedule otherwise. max_rt_delta: 13 commands can
+  // land in one 250 ms window (260), plus two commands of margin.
   const TorqueSteeringLimits GM_STEERING_LIMITS = {
-    .max_torque = 300,
-    .max_rate_up = 10,
-    .max_rate_down = 15,
+    .max_torque = safety_setup.gm_volt_4nm ? 400 : 300,
+    .max_rate_up = safety_setup.gm_volt_4nm ? 20 : 10,
+    .max_rate_down = safety_setup.gm_volt_4nm ? 20 : 15,
     .driver_torque_allowance = 65,
     .driver_torque_multiplier = 4,
-    .max_rt_delta = 128,
+    .max_rt_delta = safety_setup.gm_volt_4nm ? 300 : 128,
     .type = TorqueDriverLimited,
   };
 
@@ -143,6 +148,7 @@ static bool gm_tx_hook(const CANPacket_t *msg) {
 static safety_config gm_init(uint16_t param) {
   const uint16_t GM_PARAM_HW_CAM = 1;
   const uint16_t GM_PARAM_EV = 4;
+  const uint16_t GM_PARAM_VOLT_4NM = 32;
 
   // common safety checks assume unscaled integer values
   enum { GM_GAS_TO_CAN = 8 };  // 1 / 0.125
@@ -217,6 +223,7 @@ static safety_config gm_init(uint16_t param) {
   }
 
   safety_setup.gm_pcm_cruise = (safety_setup.gm_hw == GM_CAM);
+  safety_setup.gm_volt_4nm = GET_FLAG(param, GM_PARAM_VOLT_4NM);
 
   safety_config ret;
   if (safety_setup.gm_hw == GM_CAM) {

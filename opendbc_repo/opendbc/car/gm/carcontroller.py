@@ -193,7 +193,7 @@ class CarController(CarControllerBase):
     # Send CAN commands.
     can_sends = []
 
-    # Steering (Active: 50Hz, inactive: 10Hz)
+    # Steering (active: 50 Hz on the Volt, ~33 Hz otherwise; inactive: 10 Hz)
     steer_step = self.params.STEER_STEP if CC.latActive else self.params.INACTIVE_STEER_STEP
 
     if self.CP.networkLocation == NetworkLocation.fwdCamera:
@@ -209,16 +209,22 @@ class CarController(CarControllerBase):
 
     # Avoid GM EPS faults when transmitting messages too close together: skip this transmit if we
     # received the ASCMLKASteeringCmd loopback confirmation too recently
+    # Not on the Volt. It commands at 50 Hz, where waiting for the loopback to age put 7% of commands off by a
+    # frame, and it ran without this gate until upstream added it for other GM cars.
     last_lka_steer_msg_ms = (now_nanos - CS.loopback_lka_steering_cmd_ts_nanos) * 1e-6
-    if (self.frame - self.last_steer_frame) >= steer_step and last_lka_steer_msg_ms > MIN_STEER_MSG_INTERVAL_MS:
+    steer_msg_spaced = self.CP.carFingerprint == CAR.CHEVROLET_VOLT or last_lka_steer_msg_ms > MIN_STEER_MSG_INTERVAL_MS
+    if (self.frame - self.last_steer_frame) >= steer_step and steer_msg_spaced:
       # Initialize ASCMLKASteeringCmd counter using the camera until we get a msg on the bus
       if CS.loopback_lka_steering_cmd_ts_nanos == 0:
         self.lka_steering_cmd_counter = CS.pt_lka_steering_cmd_counter + 1
 
       if CC.latActive:
         steer_torque_request = int(round(actuators.torque * self.params.STEER_MAX))
+        delta_up = math.ceil(np.interp(CS.out.vEgo, self.params.STEER_DELTA_UP_BP, self.params.STEER_DELTA_UP_V))
+        delta_down = math.ceil(np.interp(CS.out.vEgo, self.params.STEER_DELTA_DOWN_BP, self.params.STEER_DELTA_DOWN_V))
         steer_torque_cmd = apply_driver_steer_torque_limits(
-          steer_torque_request, self.last_steer_torque_cmd, CS.out.steeringTorque, self.params)
+          steer_torque_request, self.last_steer_torque_cmd, CS.out.steeringTorque, self.params,
+          delta_up=delta_up, delta_down=delta_down, delta_down_override=self.params.STEER_DELTA_DOWN_OVERRIDE)
       else:
         steer_torque_cmd = 0
 

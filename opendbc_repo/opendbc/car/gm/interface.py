@@ -16,7 +16,8 @@ NetworkLocation = structs.CarParams.NetworkLocation
 NON_LINEAR_TORQUE_PARAMS = {
   CAR.CHEVROLET_BOLT_EUV: [2.6531724862969748, 1.0, 0.1919764879840985, 0.009054123646805178],
   CAR.GMC_ACADIA: [4.78003305, 1.0, 0.3122, 0.05591772],
-  CAR.CHEVROLET_SILVERADO: [3.29974374, 1.0, 0.25571356, 0.0465122]
+  CAR.CHEVROLET_SILVERADO: [3.29974374, 1.0, 0.25571356, 0.0465122],
+  CAR.CHEVROLET_VOLT: [1.75, 1.0, 0.191, 0.053],
 }
 
 
@@ -31,19 +32,6 @@ class CarInterface(CarInterfaceBase):
   @staticmethod
   def get_pid_accel_limits(CP, current_speed, cruise_speed):
     return CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX
-
-  # Determined by iteratively plotting and minimizing error for f(angle, speed) = steer.
-  @staticmethod
-  def get_steer_feedforward_volt(desired_angle, v_ego):
-    desired_angle *= 0.02904609
-    sigmoid = desired_angle / (1 + fabs(desired_angle))
-    return 0.10006696 * sigmoid * (v_ego + 3.12485927)
-
-  def get_steer_feedforward_function(self):
-    if self.CP.carFingerprint == CAR.CHEVROLET_VOLT:
-      return self.get_steer_feedforward_volt
-    else:
-      return CarInterfaceBase.get_steer_feedforward_default
 
   def get_lataccel_torque_siglin(self) -> tuple[list[float], np.ndarray]:
 
@@ -159,12 +147,10 @@ class CarInterface(CarInterfaceBase):
       ret.longitudinalTuning.kiBP = [5., 15.]
       ret.longitudinalTuning.kiV = [0.3, 0.6]
 
-      ret.lateralTuning.pid.kpBP = [0., 40.]
-      ret.lateralTuning.pid.kpV = [0., 0.17]
-      ret.lateralTuning.pid.kiBP = [0.]
-      ret.lateralTuning.pid.kiV = [0.]
-      ret.lateralTuning.pid.kf = 1.  # get_steer_feedforward_volt()
-      ret.steerActuatorDelay = 0.2
+      CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
+      # The center of the Volt's torque curve, fitted with NON_LINEAR_TORQUE_PARAMS.
+      ret.lateralTuning.torque.latAccelOffset = -0.40
+      # Keep the GM baseline 0.1 s steering delay, as in hewers' lateral configuration.
 
     elif candidate == CAR.GMC_ACADIA:
       ret.minEnableSpeed = -1.  # engage speed is decided by pcm

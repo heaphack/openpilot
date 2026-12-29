@@ -22,6 +22,7 @@ Base: commaai nightly-chestnut `b7d6c40de` (v1.0.1, 2026-12-28). Each change is 
 | Fingerprinting ignores diagnostics | The Volt's own checks after a start no longer leave it unrecognized |
 | hewers' steering controller | His `lateral-all` (`60964cefb`): models the EPS's assist, learns what's left on each drive, pushes a stuck wheel |
 | Steering | 4 Nm at 50 Hz, no minimum speed, the torque rate follows the EPS's own limit |
+| Road roll stays live | Above 45° of steering, at a stop and in reverse. It used to freeze with paramsd's learned values |
 | Engages from 3 mph | Instead of 18 mph |
 | Stock ASCM stays connected | openpilot disables only its LKA and ACC, in RAM. Any ASCM restart makes it stock again |
 

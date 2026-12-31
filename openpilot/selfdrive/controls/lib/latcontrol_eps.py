@@ -21,8 +21,9 @@ from openpilot.selfdrive.controls.lib.volt_eps import Steady
 # command adds at the pinion grows faster than the command, less so the faster the car goes, and more with a hand on the
 # wheel. Upstream covers that with one fitted curve for all speeds (opendbc's NON_LINEAR_TORQUE_PARAMS).
 #
-# Here the lateral acceleration the PID asks for becomes a torque at the pinion (LoadModel, four numbers fitted on drives),
-# and the EPS's own map, inverted, gives the LKA command that adds that torque (volt_eps.Steady, from the firmware):
+# Here the lateral acceleration the PID asks for becomes a torque at the pinion (LoadModel, four numbers fitted on drives
+# and one read from the EPS), and its own map, inverted, gives the LKA command that adds that torque (volt_eps.Steady,
+# from the firmware):
 #
 #   load     = k * lateral accel                              Nm at the pinion that the tires and the column take
 #   addition = load - the EPS's own return-to-centre          what the LKA command has to add
@@ -31,23 +32,28 @@ from openpilot.selfdrive.controls.lib.volt_eps import Steady
 # The addition is the command's own share. The assist the EPS gives the driver's torque is left alone: it is there with
 # the command at zero too.
 #
-# From LatControlTorque, as they are: the delay-aligned PID on lateral acceleration with its gains, and the shape of the
-# friction and jerk terms. Different: the size of the friction, the share of the road's roll, a constant offset, a centring
-# term, the EPS's return-to-centre, limits that follow the map, how the driver is handled and how a limited command is
-# told. The loop gain is not LatControlTorque's either: the same error moves the command by k / the map's slope, which is
-# 0.7 to 0.9 times what the Volt's LatControlTorque tune does with it on a straight and 0.5 to 0.9 times in a 1.5 m/s^2
-# curve, least at low speed.
+# From LatControlTorque, as they are: the delay-aligned PID on lateral acceleration with its integral gain, its
+# proportional gain from 20 m/s up, and the shape of the friction and jerk terms. Different: the proportional gain below
+# 20 m/s (KP_SCALE), the size of the friction, the share of the road's roll, an offset, a centring term, the EPS's
+# return-to-centre and pull compensation, limits that follow the map, how the driver is handled and how a limited command
+# is told. The loop gain is not LatControlTorque's at any speed: the same error moves the command by k / the map's slope,
+# which is 0.7 to 0.9 times what the Volt's LatControlTorque tune does with it on a straight and 0.5 to 0.9 times in a
+# 1.5 m/s^2 curve, least at low speed, and KP_SCALE comes on top of that.
 #
-# The driver. Their torque moves the command along the assist curve: with it the same command adds more, against it less.
-# The low-passed torque is taken into the map only where it lowers the command, so a hand on the wheel never raises it.
-# While they steer (steeringPressed, and DRIVER_STEER_HOLD after), feedback against them is no stiffer than at highway
-# speed and the integrator holds, as in hewers' LatControlSteer: the gain is 4 times the highway's at 10 m/s and 300 times
-# at 1 m/s, and the wheel turning in ahead of the plan reads as a large error the other way.
+# The torsion bar. Its torque moves the command along the assist curve: with it the same command adds more, against it
+# less. The low-passed torque goes into the map as it reads, both ways. Hands off it is not zero: in a turn it reads 0.2
+# to 0.4 Nm against the command, and at 2 to 4 Nm of command that takes 1.4 to 3.2 Nm off what the command adds at the
+# pinion (first drive, 2026-12-31, where only torque with the command was counted and the feedback made up the rest).
+# The same goes for a hand: against the command it now raises it, up to the cap.
 #
-# Not in it: the EPS's filters, its damping, its rate limit and its pull compensation (whose share is in the offset). The
-# map is the settled one. After a step in the command the unit takes 0.1 to 0.5 s to get there, longest for large steps
-# where its rate limit holds, and its lead filter overshoots on the way: the first peak of a small step is 2 to 4 times
-# its settled size (0.6 Nm of command at 72 km/h: 2.9 Nm at the pinion before 1.1).
+# The driver. While they steer (steeringPressed, and DRIVER_STEER_HOLD after), feedback against them is no stiffer than
+# at highway speed and the integrator holds, as in hewers' LatControlSteer: the gain is 1.75 times the highway's at
+# 10 m/s and 125 times at 1 m/s, and the wheel turning in ahead of the plan reads as a large error the other way.
+#
+# Not in it: the EPS's filters, its damping and its rate limit. The map is the settled one. After a step in the command
+# the unit takes 0.1 to 0.5 s to get there, longest for large steps where its rate limit holds, and its lead filter
+# overshoots on the way: the first peak of a small step is 2 to 4 times its settled size (0.6 Nm of command at 72 km/h:
+# 2.9 Nm at the pinion before 1.1).
 #
 # LateralTorqueBaseline (param) puts these cars back on the controller of their car params' tune, same build, for A/B drives.
 
@@ -56,19 +62,28 @@ DRIVER_STEER_HOLD = 1.0  # s the driver counts as steering after steeringPressed
 STEER_LIMITED_FRAMES = 5  # carOutput answers one of this many last requests: the Volt sends every other frame and card
                           # runs a frame behind, 3 frames at most on six drives
 STEER_LIMITED_TOLERANCE = 1e-2  # of full scale, as controlsd's own
-VERSION = 32  # torqueState.version, to tell this controller's drives from LatControlTorque's
+# The proportional gain is LatControlTorque's x KP_SCALE. At LatControlTorque's gain the feedback is a spring of 0.4 to
+# 0.6 Nm at the pinion per degree of wheel from 2 to 10 m/s, and on the first drive (2026-12-31) the wheel swung at 2 Hz
+# for 10 s from 41 km/h down: the loop gain was 1 at -180 degrees, 54 of them from the car controller's rate limit.
+# Not tuned on the car: on the same recorded swing, open loop, the request goes from 0.96 to 0.47 Nm rms
+KP_SCALE_SPEEDS, KP_SCALE = [12., 20.], [0.4, 1.0]  # m/s
+KP_SPEEDS = sorted(set(INTERP_SPEEDS) | set(KP_SCALE_SPEEDS))
+KP_EPS = [float(np.interp(x, INTERP_SPEEDS, KP_INTERP) * np.interp(x, KP_SCALE_SPEEDS, KP_SCALE)) for x in KP_SPEEDS]
+PULL_SPEEDS = [10., 40.]  # km/h. The EPS's pull compensation comes in between these (its firmware's table)
+VERSION = 33  # torqueState.version, to tell this controller's drives from LatControlTorque's. 32 was the first drive's
 
 
 @dataclass(frozen=True)
 class LoadModel:
   """What the steering takes at the pinion, left positive, beyond what the EPS gives with the LKA command at zero:
 
-    load = k * (lateral accel + roll_share * g * roll) + offset + friction * (the way it moves)
-           + centre * tanh((steering angle - angle offset) / centre_width)                                      [Nm]
+    load = k * (lateral accel + roll_share * g * roll) + offset + pull * (0 to 1 over PULL_SPEEDS)
+           + friction * (the way it moves) + centre * tanh((steering angle - angle offset) / centre_width)      [Nm]
   """
   k: float             # Nm per m/s^2
   friction: float      # Nm
-  offset: float        # Nm. Has the device's roll mount bias, road crown and the EPS's pull compensation in it
+  offset: float        # Nm. Has the device's roll mount bias and road crown in it
+  pull: float          # Nm. What the EPS's pull compensation takes off the load once it is fully in, at PULL_SPEEDS[1]
   centre: float        # Nm
   centre_width: float  # deg
   roll_share: float    # of the lateral accel's gain
@@ -87,8 +102,14 @@ class LoadModel:
 # same samples 0.29, hewers' 0.28 without its learner, 0.25 with it); without the centre term 0.32. Tables over speed for
 # k and friction (up to 16 numbers) gave 0.29, so there are none. Below 10 m/s it is about 0.1 Nm short, and nothing below
 # 4 m/s was fitted. One car, one device mount, one week: the offset above all is this car's as it was then.
+# The fit had one offset, -1.755. pull is the part of it that is the EPS's pull compensation: 0.60 Nm to the left on this
+# car as read from the EPS on 2026-12-29, which its firmware brings in from 10 to 40 km/h. The size is not settled. With
+# all of it in the offset the delivered torque on the six drives' straights is 0.48 Nm at the pinion from the model at 4
+# to 6 m/s and 0.36 at 6 to 8, against 0.44 and 0.30 from this alone. But the feedforward's command there, against the
+# one gold-volt sent, goes from 0.10 and 0.06 Nm too far right to 0.11 and 0.07 too far left; half of it would centre
+# that. The EPS relearns the value in hand driving above 40 km/h, so it is this car's as it was then too.
 EPS_MODELS = {
-  "CHEVROLET_VOLT": LoadModel(k=3.917, friction=0.679, offset=-1.755, centre=0.392, centre_width=4.0, roll_share=0.85, steer_max_nm=3.0),
+  "CHEVROLET_VOLT": LoadModel(k=3.917, friction=0.679, offset=-1.155, pull=-0.60, centre=0.392, centre_width=4.0, roll_share=0.85, steer_max_nm=3.0),
 }
 
 
@@ -105,7 +126,7 @@ class LatControlEps(LatControl):
     self.model = EPS_MODELS[CP.carFingerprint]
     self.steer_max_nm = car_steer_max_nm(self.model, CI)
     self.eps = Steady(lka_cap_nm=self.steer_max_nm)
-    self.pid = PIDController([INTERP_SPEEDS, KP_INTERP], KI, rate=1 / self.dt)
+    self.pid = PIDController([KP_SPEEDS, KP_EPS], KI, rate=1 / self.dt)
     self.driver_torque = FirstOrderFilter(0.0, DRIVER_TORQUE_TAU, self.dt)
     self.driver_steer_time = DRIVER_STEER_HOLD  # since the driver last pressed the wheel
     self.driver_steer_dir = 0.
@@ -177,7 +198,7 @@ class LatControlEps(LatControl):
     # the error is right positive and the driver's torque left positive: with the same sign the feedback is against them
     feedback_error = error
     if driver_steering and error * self.driver_steer_dir > 0.:
-      feedback_error *= KP_INTERP[-1] / float(np.interp(v, INTERP_SPEEDS, KP_INTERP))
+      feedback_error *= KP_EPS[-1] / float(np.interp(v, KP_SPEEDS, KP_EPS))
 
     # the load model. Its lateral accel and friction terms are LatControlTorque's, in its units (m/s^2, right positive);
     # the terms in Nm (left positive) go in over k, so the PID's limits and anti-windup count all of it
@@ -185,15 +206,14 @@ class LatControlEps(LatControl):
     centre = m.centre * math.tanh((angle_desired - params.angleOffsetDeg) / m.centre_width)
     eps_return = self.eps.return_to_centre(kmh, angle_desired, driver_torque)
     ff = future_desired_lateral_accel - m.roll_share * params.roll * ACCELERATION_DUE_TO_GRAVITY
-    ff -= (m.offset + centre - eps_return) / k
+    offset = m.offset + m.pull * float(np.interp(kmh, PULL_SPEEDS, [0., 1.]))
+    ff -= (offset + centre - eps_return) / k
     friction = m.friction / k
     ff += float(np.interp(feedback_error + JERK_GAIN * desired_lateral_jerk, [-FRICTION_THRESHOLD, FRICTION_THRESHOLD], [-friction, friction]))
 
-    # what the capped command can add here, as the lateral accel the PID may ask for. Each way takes the driver's torque
-    # only if it is that way too, where it lowers the command
-    with_left, with_right = max(driver_torque, 0.), min(driver_torque, 0.)
-    lowest = self.eps.limits(kmh, with_right, CS.steeringAngleDeg)[0]
-    highest = self.eps.limits(kmh, with_left, CS.steeringAngleDeg)[1]
+    # what the capped command can add here, as the lateral accel the PID may ask for, with the torsion bar as it reads:
+    # against the command it can add less than the map says for a free wheel
+    lowest, highest = self.eps.limits(kmh, driver_torque, CS.steeringAngleDeg)
     self.pid.set_limits(-lowest / k, -highest / k)
 
     if not active:
@@ -204,7 +224,7 @@ class LatControlEps(LatControl):
       freeze_integrator = steer_limited_by_safety or driver_steering or v < 5
       output_lataccel = self.pid.update(feedback_error, speed=v, feedforward=ff, freeze_integrator=freeze_integrator)
       addition = -k * output_lataccel
-      lka_torque, reached = self.eps.command(addition, kmh, with_left if addition > 0. else with_right, CS.steeringAngleDeg)
+      lka_torque, reached = self.eps.command(addition, kmh, driver_torque, CS.steeringAngleDeg)
       output_torque = -lka_torque / self.steer_max_nm
 
       pid_log.active = True
@@ -216,8 +236,8 @@ class LatControlEps(LatControl):
       pid_log.actualLateralAccel = float(measurement)
       pid_log.desiredLateralAccel = float(setpoint)
       pid_log.desiredLateralJerk = float(desired_lateral_jerk)
-      # at the end of what the command can add, whichever command gives it: with the driver's torque that way it can be
-      # less than the cap
+      # at the end of what the command can add, whichever command gives it: with the torsion bar's torque that way it
+      # can be less than the cap
       at_limit = not reached or not lowest + 1e-6 < addition < highest - 1e-6
       pid_log.saturated = bool(self._check_saturation(at_limit, CS, steer_limited_by_safety, curvature_limited))
 

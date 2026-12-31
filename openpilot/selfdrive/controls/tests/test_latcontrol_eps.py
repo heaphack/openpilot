@@ -17,7 +17,8 @@ from opendbc.car.vehicle_model import VehicleModel
 from openpilot.common.params import UnknownKeyName
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.controls.controlsd import Controls
-from openpilot.selfdrive.controls.lib.latcontrol_eps import LatControlEps, EPS_MODELS, VERSION, DRIVER_STEER_HOLD, STEER_LIMITED_FRAMES
+from openpilot.selfdrive.controls.lib.latcontrol_eps import LatControlEps, EPS_MODELS, VERSION, DRIVER_STEER_HOLD, STEER_LIMITED_FRAMES, \
+                                                            KP_SPEEDS, KP_EPS, KP_SCALE, KP_SCALE_SPEEDS, PULL_SPEEDS
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque, INTERP_SPEEDS, KP_INTERP
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.volt_eps import Steady
@@ -161,11 +162,14 @@ class TestLatControlEps(OpenpilotTestCase):
     assert outs[0] < 0. < outs[-1]
 
   def test_straight_road_holds_the_offset(self):
-    # with nothing asked the command adds the load model's offset, and nothing else
-    lac, VM, _ = make()
-    torque, _, _ = settle(lac, VM, state(), 0.)
+    # with nothing asked the command adds the load model's offset, and nothing else. The EPS's pull compensation is
+    # part of it by as much as the EPS has it in at that speed: none of it at 10 km/h, all of it from 40 km/h
     m = EPS_MODELS[GM.CHEVROLET_VOLT]
-    assert abs(lac.eps.addition(torque * lac.steer_max_nm, 25. * 3.6) - m.offset) < 0.03
+    assert m.pull < 0. and PULL_SPEEDS == [10., 40.]
+    for kmh, share in ((20., 1 / 3), (25., 0.5), (40., 1.), (90., 1.)):
+      lac, VM, _ = make()
+      torque, _, _ = settle(lac, VM, state(v=kmh / 3.6), 0.)
+      assert abs(lac.eps.addition(torque * lac.steer_max_nm, kmh) - (m.offset + share * m.pull)) < 0.03
 
   def test_feedforward_matches_the_load_model(self):
     lac, VM, _ = make()
@@ -174,7 +178,7 @@ class TestLatControlEps(OpenpilotTestCase):
     CS = state(v=v)
     torque, _, _ = settle(lac, VM, CS, curvature)
     angle = CS.steeringAngleDeg
-    load = m.k * 0.003 * v ** 2 + m.offset + m.centre * math.tanh(angle / m.centre_width) + 0.  # no friction at rest
+    load = m.k * 0.003 * v ** 2 + m.offset + m.pull + m.centre * math.tanh(angle / m.centre_width) + 0.  # no friction at rest
     addition = load - lac.eps.return_to_centre(v * 3.6, angle)
     assert abs(lac.eps.addition(torque * lac.steer_max_nm, v * 3.6) - addition) < 0.05
 
@@ -290,8 +294,8 @@ class TestLatControlEps(OpenpilotTestCase):
 
   def test_feedback_against_a_steering_driver_is_the_highway_s(self):
     v = 5.
-    highway = KP_INTERP[-1] / float(np.interp(v, INTERP_SPEEDS, KP_INTERP))
-    assert highway < 0.1
+    highway = KP_EPS[-1] / float(np.interp(v, KP_SPEEDS, KP_EPS))
+    assert highway < 0.2
     params = log.VehicleParameters.new_message()
 
     def p_term(driver, pressed, frames=1, lac=None):
@@ -303,7 +307,7 @@ class TestLatControlEps(OpenpilotTestCase):
       return lac_log.p, lac
 
     alone, _ = p_term(0., False)
-    assert alone > 1.
+    assert alone > 0.5
     against, lac = p_term(1.5, True)  # the driver holds it left
     assert abs(against - highway * alone) < 1e-6
     assert abs(p_term(-1.5, True)[0] - alone) < 1e-6  # the driver steers right too: untouched
@@ -314,34 +318,49 @@ class TestLatControlEps(OpenpilotTestCase):
     after, _ = p_term(0., False, 2, lac)
     assert abs(after - alone) < 1e-6 and lac.pid.i != 0.
 
-  def test_a_hand_never_raises_the_command(self):
-    def command(driver):
+  def test_the_torsion_bar_counts_both_ways(self):
+    # the EPS adds the torsion bar's torque to the command before its assist curve whichever way it points, so the same
+    # load takes less command with the bar's torque that way and more with it against
+    kmh = 36.
+    m = EPS_MODELS[GM.CHEVROLET_VOLT]
+
+    def command(bar):
       lac, VM, _ = make()
-      CS = state(v=10., torque=driver)
+      CS = state(v=kmh / 3.6, torque=bar)
       torque, _, _ = settle(lac, VM, CS, -0.02)  # left, 2 m/s^2
-      return torque * lac.steer_max_nm
+      return torque * lac.steer_max_nm, lac, CS.steeringAngleDeg
 
-    alone = command(0.)
-    assert alone > 0.5
-    assert command(0.9) < alone - 0.1  # a hand the same way: the EPS adds more for the same command, so less of it
-    # a hand against it: the same command adds less, and that is not made up. Less of the EPS's own return-to-centre to
-    # work against is all it changes
-    against = command(-0.9)
-    assert command(0.9) < against <= alone
-    lac = make()[0]
-    less_return = lac.eps.return_to_centre(36., 10.) - lac.eps.return_to_centre(36., 10., -0.9)
-    assert less_return < 0. and against > alone - 0.5
+    alone, lac, angle = command(0.)
+    assert 0.5 < alone < lac.steer_max_nm - 0.5
+    load = lac.eps.addition(alone, kmh) + lac.eps.return_to_centre(kmh, angle)
+    for bar in (0.9, 0.3, -0.3, -0.9):
+      lka, lac, _ = command(bar)
+      assert (lka < alone) == (bar > 0.) and abs(lka - alone) > 0.1
+      # at the pinion it comes to the same: the command's share with that torque on the bar, and what the EPS's own
+      # return-to-centre still gives with it
+      assert abs(lac.eps.addition(lka, kmh, bar) + lac.eps.return_to_centre(kmh, angle, bar) - load) < 0.06
+      # and the PID's limits are what the capped command can add with that torque on the bar
+      lowest, highest = lac.eps.limits(kmh, bar)
+      assert abs(lac.pid.neg_limit + highest / m.k) < 1e-3 and abs(lac.pid.pos_limit + lowest / m.k) < 1e-3
+    free = lac.eps.limits(kmh)[1]
+    assert lac.eps.limits(kmh, -0.3)[1] < free - 1. and lac.eps.limits(kmh, 0.3)[1] > free + 1.
 
-  def test_same_feedback_as_latcontrol_torque(self):
+  def test_feedback_is_latcontrol_torque_s_scaled_below_highway_speed(self):
     eps, VM, _ = make()
     torque, _, _ = make(LatControlTorque, tune='torque')
-    assert eps.pid._k_p == torque.pid._k_p and eps.pid._k_i == torque.pid._k_i
-    # the same error gives the same proportional term
+    assert eps.pid._k_i == torque.pid._k_i
+    assert KP_SCALE_SPEEDS == [12., 20.] and KP_SCALE == [0.4, 1.0]
+    assert eps.pid._k_p == [KP_SPEEDS, KP_EPS] and torque.pid._k_p == [INTERP_SPEEDS, KP_INTERP]
+    # the same error gives the same proportional term from 20 m/s up and KP_SCALE[0] of it up to 12 m/s
     params = log.VehicleParameters.new_message()
-    CS = state(v=20., angle=3.)
-    _, _, a = eps.update(True, CS, VM, params, False, 0., False, 0.2)
-    _, _, b = torque.update(True, CS, VM, params, False, 0., False, 0.2)
-    assert abs(a.p - b.p) < 1e-9 and abs(a.error - b.error) < 1e-9
+    for v, scale in ((1., 0.4), (3., 0.4), (5., 0.4), (10., 0.4), (12., 0.4), (15., 0.625), (20., 1.), (30., 1.), (40., 1.)):
+      CS = state(v=v, angle=3.)
+      _, _, a = eps.update(True, CS, VM, params, False, 0., False, 0.2)
+      _, _, b = torque.update(True, CS, VM, params, False, 0., False, 0.2)
+      assert abs(a.error - b.error) < 1e-9 and abs(a.p - scale * b.p) < 1e-6 * max(1., abs(b.p))  # the log's are 32 bit
+    # and nowhere more than LatControlTorque's
+    for v in np.arange(0., 45., 0.25):
+      assert np.interp(v, KP_SPEEDS, KP_EPS) <= np.interp(v, INTERP_SPEEDS, KP_INTERP) + 1e-12
 
   @parameterized.expand([('pid',), ('torque',)])
   def test_controlsd_publishes_its_log_whatever_the_tune(self, tune):

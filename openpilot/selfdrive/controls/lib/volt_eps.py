@@ -9,8 +9,9 @@ sign of the command.
 
     eps = Steady(lka_cap_nm=4.0)                      # 3.0 on a stock unit
     eps.addition(lka_nm, kmh, driver_nm)              # what the command adds at the pinion, settled
-    eps.command(addition_nm, kmh, driver_nm)          # the inverse: (lka_nm to 0.01 Nm, whether the unit can reach it)
-    eps.return_to_centre(kmh, angle_deg, driver_nm)   # the unit's own return torque, there with the command at zero too
+    eps.command_for_torque(addition_nm, kmh, driver_nm)  # the inverse: (lka_nm to 0.01 Nm, whether the unit can reach it)
+    eps.return_to_center(kmh, angle_deg, driver_nm)   # the unit's own return torque, there with the command at zero too
+    eps.pull_compensation(kmh)                        # its pull compensation, likewise (Steady(pull_nm=...), the unit's own)
     eps.limits(kmh, driver_nm), eps.request_rate(kmh)
 """
 import math
@@ -86,19 +87,24 @@ def _knee(z, w):
 
 
 SAME = 1e-9   # Nm at the pinion: additions this close are the same level (a clamp's flat stretch)
+PULL_KMH = (10.0, 40.0)   # pull compensation's weight: 0 up to the first speed, 1 from the second (source 0)
+PULL_LIMIT_NM = 3.0       # and its limit
 
 
 class Steady:
   """The settled EPS for one unit.  lka_cap_nm: 3.0 stock, 4.0 patched; None = as in the tables.
   A cap that is not a whole 0.01 Nm is taken as the last whole command under it.
-  output_mode 1 = return-to-centre on (it only matters at the amplitude clamp, see addition())."""
+  output_mode 1 = return-to-center on (it only matters at the amplitude clamp, see addition()).
+  pull_nm: the unit's own pull compensation at full weight, Nm at the pinion in the sign of the command
+  (see pull_compensation()); 0 on a unit that has learned none."""
 
-  def __init__(self, lka_cap_nm=None, output_mode=1, tables=TABLES):
+  def __init__(self, lka_cap_nm=None, output_mode=1, tables=TABLES, pull_nm=0.0):
     self.t = t = tables
     cap = t['lka_cap'] if lka_cap_nm is None else int(round(lka_cap_nm * 1024))
     self.cap = min(cap, t['sum_cap'] if lka_cap_nm is None else cap)      # request cap and command-sum cap, words
     self.cap_code = self.cap * 100 // 1024                                # largest command the unit follows, 0.01 Nm
     self.output_mode = output_mode
+    self.pull_nm = _clip(float(pull_nm), -PULL_LIMIT_NM, PULL_LIMIT_NM)
     self.amp = float(t['amplitude_limit'])
     self._kmh = None
 
@@ -125,7 +131,7 @@ class Steady:
          (self.high - self.mid) * _knee(x - self.start2, self.width2)) / 1024.0
     return math.copysign(min(shaped, 16320.0), lp)
 
-  def _return_to_centre(self, angle_deg, tb):
+  def _return_to_center(self, angle_deg, tb):
     """offset3 with its ramp weight settled (predictor.py _return_to_centre)"""
     if self.output_mode != 1:
       return 0.0
@@ -156,17 +162,27 @@ class Steady:
     if kmh != self._kmh:
       self._schedule(kmh)
     tb = -tbar_nm * 1024.0
-    return tb, self._return_to_centre(angle_deg, tb)
+    return tb, self._return_to_center(angle_deg, tb)
 
   # ------------------------------------------------------------------ Nm, CAN signs
   def pinion(self, lka_nm, kmh, tbar_nm=0.0, angle_deg=0.0):
-    """settled torque the motor is commanded to add at the pinion [Nm]: everything, return-to-centre included"""
+    """settled torque the motor is commanded to add at the pinion [Nm]: everything but pull compensation, return-to-center included"""
     tb, o3 = self._inputs(kmh, tbar_nm, angle_deg)
     return -self._final(int(round(lka_nm * 100.0)), tb, o3) / 64.0
 
-  def return_to_centre(self, kmh, angle_deg, tbar_nm=0.0):
-    """settled return-to-centre torque at the pinion [Nm, sign of the command]: it pushes toward angle 0"""
+  def return_to_center(self, kmh, angle_deg, tbar_nm=0.0):
+    """settled return-to-center torque at the pinion [Nm, sign of the command]: it pushes toward angle 0"""
     return -self._inputs(kmh, tbar_nm, angle_deg)[1] / 64.0
+
+  def pull_compensation(self, kmh):
+    """the unit's pull compensation at the pinion [Nm, sign of the command]: pull_nm weighted by speed and by
+    nothing else.  Like return-to-center it is there with the command at zero too, and off unless output mode
+    is 1.  The unit learns the value in hand driving above 40 km/h and keeps it (stored value / 256 Nm), so it
+    is the unit's and not calibration.  Its learning, its slew and its place among the clamps are not modeled,
+    and no bench recording has it (the bench unit's is 0): it is not in pinion()."""
+    if self.output_mode != 1:
+      return 0.0
+    return self.pull_nm * _clip((kmh - PULL_KMH[0]) / (PULL_KMH[1] - PULL_KMH[0]), 0.0, 1.0)
 
   def addition(self, lka_nm, kmh, tbar_nm=0.0, angle_deg=0.0):
     """what the LKA command adds at the pinion [Nm]: settled torque with it minus settled torque without"""
@@ -191,7 +207,7 @@ class Steady:
     c = _clip(int(round(lka_nm * 100.0)), -self.cap_code + 1, self.cap_code - 1)
     return (self._final(c - 1, tb, o3) - self._final(c + 1, tb, o3)) / 64.0 / 0.02
 
-  def command(self, addition_nm, kmh, tbar_nm=0.0, angle_deg=0.0):
+  def command_for_torque(self, addition_nm, kmh, tbar_nm=0.0, angle_deg=0.0):
     """The inverse.  Returns (lka_nm, reached): the 0.01 Nm command whose addition is nearest to
     addition_nm.  Where several commands give that same addition (the unit's clamps make it flat,
     with enough driver torque for every command of one sign) it is the smallest of them, so a

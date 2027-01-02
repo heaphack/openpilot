@@ -1,8 +1,8 @@
 # Heaphack lateral
 
 `gold-volt-12-29-26` with its steering controller replaced: `LatControlEps` in place of hewers' `LatControlSteer`.
-Everything else is Gold Volt's, see below. Driven four times on 2026-12-31: version 32 once, version 33 three times.
-**Version 34's load model is not driven yet.**
+Everything else is Gold Volt's, see below. Driven five times: version 32 once and version 33 three times on 2026-12-31,
+version 34 once on 2027-01-01. **Version 35 is not driven yet.**
 
 Base: commaai nightly-chestnut `b7d6c40de` (v1.0.1, 2026-12-28). Each change is its own commit on top.
 
@@ -31,8 +31,9 @@ inverted, gives the LKA command that adds the rest at this speed and driver torq
   compensation, 0.60 Nm to the left on this car as read from the EPS, which it brings in from 10 to 40 km/h.
 - **Feedback** is upstream's, with its delay alignment and integral gain. The proportional gain is upstream's from
   72 km/h up and 0.4 of it up to 43 km/h. Through the map the same error moves the command another 0.5 to 0.9 times as
-  much as with the Volt's `LatControlTorque` tune. It's the same in version 34 as in version 33: the load model's lower
-  gain doesn't change it.
+  much as with the Volt's `LatControlTorque` tune. The load model's lower gain doesn't change it. Upstream's friction
+  term isn't in it from version 35: the part that follows the plan is the load model's, and the part that answered the
+  tracking error is dropped.
 - **The torsion bar's torque** goes into the map as it reads, both ways: against the command the same command adds
   less at the pinion, so more is sent. That holds for a hand on the wheel too, up to the 4 Nm cap.
 - **The driver:** while they steer, and for 1 s after, feedback against them is held to its highway gain and the
@@ -80,6 +81,26 @@ Three drives. What they showed, and what version 34 changes:
   plans: whether the car tracks better takes a drive.
 - **The wheel still swung twice** (22 s and 3 s). Nothing in the feedback changed for it.
 
+## Version 34 drive (2027-01-01)
+
+One drive, 5.3 min hands off. What it showed, and what version 35 changes:
+
+- **The load model held up.** What the feedforward left to the feedback over 2 s and longer was 0.68 Nm rms at the
+  pinion. Version 33's and hewers' feedforward, replayed on the same recording, leave 1.21 and 1.05. Over the ten
+  hardest turns the feedback averaged 0% of the feedforward, turn by turn −11% to +12%.
+- **The wheel swung at 1.2 to 1.6 Hz below 43 km/h**: three times, 11% of the hands-off time there (version 33: none).
+  On a straight the planned steering angle moves by up to a degree with no maneuver behind it. `mechanical_friction`,
+  `tire_scrub_torque` and `unknown_centering_torque` turn that into torque, and the wheel follows. **Version 35
+  doesn't change this**, so that it changes one thing only.
+- **A 3 Hz ripple at 43 to 75 km/h.** It's the feedback's, and it's in the version 33 and hewers' drives too.
+- **Friction was covered twice.** Upstream's friction term answers the planned jerk and the tracking error under one
+  cap. Version 34 moved the plan's half into the load model and kept the error's half with a cap of its own, so the two
+  gave up to 1.45 Nm for 0.77 Nm of friction. On the road the error's half pointed along the wheel's motion half the
+  time, which is chance. It was a second proportional gain of 3.4 Nm per m/s², 0.4 to 1.1 times the PID's own from
+  29 km/h up.
+- **Version 35 drops the friction term on the tracking error.** Nothing else changes: the load model is version 34's.
+- **"Take control" in one hard turn** was again openpilot's cap on planned lateral acceleration, not the torque limit.
+
 ## Before the next drive
 
 - The same car and device mount as the six drives. `unknown_steering_pull_torque` is this car's on that mount, the
@@ -87,18 +108,21 @@ Three drives. What they showed, and what version 34 changes:
   mount that reads roll 1° off shifts the torque on a straight by 0.53 Nm. With another mount, tires or alignment
   the car pulls to one side until the integrator has taken it up, which takes tens of seconds and doesn't happen below
   5 m/s.
-- New in version 34: `mechanical_friction` turns around when the plan reverses, 0.77 Nm each way over half a degree of
-  planned wheel. The planned angle is smoothed by 0.2 s for it, and on recorded plans the feedforward moves no faster
-  than version 33's. But a recorded plan doesn't react to the car. Watch for a slow weave on straights.
-- Above 58 km/h the feedforward asks 0.4 to 0.6 Nm too much along the wheel's motion. Watch for overshoot in lane
+- New in version 35: a small tracking error is answered by the proportional gain alone, 4.5 Nm per m/s² at 43 km/h
+  where it was 7.9. Nobody has driven without the term. Watch straights for a car that sits beside the plan or comes
+  back to it slowly, and for `torqueState.i` doing more of the work.
+- The 3 Hz ripple at 43 to 75 km/h should be smaller than on version 34's drive. That's from the loop gain on recorded
+  data, not from a drive.
+- Below 43 km/h expect the wheel to swing on straights as on version 34's drive, and keep a hand ready. The feedback
+  there is a little weaker now (7% at 11 km/h, 42% at 29 km/h), which can go either way for the swing. Nothing below
+  4 m/s went into the load model.
+- Above 58 km/h the feedforward asks 0.4 to 0.7 Nm too much along the wheel's motion. Watch for overshoot in lane
   changes and curve entries there.
-- Watch below 45 km/h for the 2 Hz swing and for the opposite, a slow return to the lane: the feedback there is 0.4 of
-  what it was. Nothing below 4 m/s went into the load model.
 - A hand against the command now raises it. On the six drives' own interventions the command opposes the driver by
   more than 2 Nm in 8.8% of frames (version 32 3.6%, upstream's controller 60%), and is at full scale in 0.2%.
 - Watch `torqueState.i` on straights (steady beyond 0.2 m/s² means the pull torque is off), lateral acceleration falling
-  short in curves with `i` growing (the gain is low), and a 3 to 6 Hz ripple in the command or the wheel at 70 to
-  90 km/h. `torqueState` is in the PID's m/s²: × 3.917 gives Nm at the pinion.
+  short in curves with `i` growing (the gain is low). `torqueState` is in the PID's m/s²: × 3.917 gives Nm at the
+  pinion. From version 35 `torqueState.f` is the plan's feedforward alone, and `p` and `i` are all of the feedback.
 
 ## Requirements
 

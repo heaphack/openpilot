@@ -18,10 +18,9 @@ from openpilot.common.params import UnknownKeyName
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.controls.controlsd import Controls
 from openpilot.selfdrive.controls.lib.latcontrol_eps import LatControlEps, EPS_MODELS, EPS_UNITS, VERSION, DRIVER_STEER_HOLD, STEER_LIMITED_FRAMES, \
-                                                            KP_SPEEDS, KP_EPS, KP_SCALE, KP_SCALE_SPEEDS, FEEDBACK_NM_PER_ACCEL, ERROR_FRICTION_NM, \
+                                                            KP_SPEEDS, KP_EPS, KP_SCALE, KP_SCALE_SPEEDS, FEEDBACK_NM_PER_ACCEL, \
                                                             MechanicalFriction, side_force_centering_torque, angle_centering_torque, \
                                                             unknown_centering_torque, mechanical_centering_torque, tire_scrub_torque
-from opendbc.car.lateral import FRICTION_THRESHOLD
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque, INTERP_SPEEDS, KP_INTERP
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.volt_eps import Steady
@@ -282,10 +281,10 @@ class TestLatControlEps(OpenpilotTestCase):
     assert abs(angle) > 0.1 and abs(side_force_centering_torque(m, 0., 0.03) - m.side_force_gain * 9.81 * 0.03) < 1e-3
     assert abs((add(banked) - add(flat)) - expected) < 0.05
 
-  def test_the_feedback_is_the_one_that_was_driven(self):
+  def test_the_feedback_is_the_pid_alone(self):
     # the PID's output becomes torque at version 33's gain, whatever the load model's is now
     m = EPS_MODELS[GM.CHEVROLET_VOLT]
-    assert FEEDBACK_NM_PER_ACCEL == 3.917 and ERROR_FRICTION_NM == 0.679 and m.side_force_gain < 3.5
+    assert FEEDBACK_NM_PER_ACCEL == 3.917 and m.side_force_gain < 3.5
     params = log.VehicleParameters.new_message()
     kmh = 90.
     lac, VM, _ = make()
@@ -294,9 +293,8 @@ class TestLatControlEps(OpenpilotTestCase):
       lac, VM, _ = make()
       torque, _, lac_log = lac.update(True, state(angle=angle), VM, params, False, 0., False, 0.2)
       assert lac_log.error > 0.
-      # the friction term's answer to the error, all of it from FRICTION_THRESHOLD on
-      friction = min(lac_log.error / FRICTION_THRESHOLD, 1.) * ERROR_FRICTION_NM / FEEDBACK_NM_PER_ACCEL
-      assert abs((lac_log.f - on_the_plan.f) - friction) < 1e-6
+      # the feedforward does not answer the error: friction is the load model's, on the plan's motion
+      assert abs(lac_log.f - on_the_plan.f) < 1e-6 and lac_log.p > 0.
       # and the whole of it, at the pinion
       asked = -FEEDBACK_NM_PER_ACCEL * (lac_log.p + lac_log.i + lac_log.f)
       lowest, highest = lac.eps.limits(kmh)

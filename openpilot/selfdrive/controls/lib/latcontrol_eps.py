@@ -4,7 +4,6 @@ from collections import deque
 from dataclasses import dataclass
 
 from openpilot.cereal import log
-from opendbc.car.lateral import FRICTION_THRESHOLD
 from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.pid import PIDController
@@ -37,8 +36,12 @@ from openpilot.selfdrive.controls.lib.volt_eps import Steady
 # The addition is the command's own share. The assist the EPS gives the driver's torque is left alone: it is there with
 # the command at zero too.
 #
-# Feedback is LatControlTorque's: the delay-aligned PID on lateral acceleration with its integral gain, its proportional
-# gain from 20 m/s up (KP_SCALE of it below), and the answer of its friction term to the error (ERROR_FRICTION_NM).
+# Feedback is LatControlTorque's: the delay-aligned PID on lateral acceleration with its integral gain and its
+# proportional gain from 20 m/s up (KP_SCALE of it below). LatControlTorque's friction term is not in it. That term
+# answers the planned jerk and the tracking error under one cap. The plan's half is the load model's (mechanical_friction
+# and tire_scrub_torque read the planned wheel motion). The error's half was here up to version 34 with a cap of its
+# own: the two gave up to 1.45 Nm for 0.77 Nm of friction, and on the road it was a second proportional gain of 3.4 Nm
+# per m/s^2, 0.4 to 1.1 times the PID's from 8 m/s up.
 # FEEDBACK_NM_PER_ACCEL turns what it asks for into Nm at the pinion. The loop gain is not LatControlTorque's at any
 # speed: the same error moves the command by FEEDBACK_NM_PER_ACCEL / the map's slope, which is 0.7 to 0.9 times what the
 # Volt's LatControlTorque tune does with it on a straight and 0.5 to 0.9 times in a 1.5 m/s^2 curve, least at low speed,
@@ -76,17 +79,15 @@ KP_EPS = [float(np.interp(x, INTERP_SPEEDS, KP_INTERP) * np.interp(x, KP_SCALE_S
 # Nm at the pinion per m/s^2 the PID asks for. It was the load model's gain up to version 33 (3.917). That gain is lower
 # now, and this stays so that the feedback is the one that was driven
 FEEDBACK_NM_PER_ACCEL = 3.917
-# Nm. LatControlTorque's friction term answers the tracking error as well as the planned jerk: all of it from
-# FRICTION_THRESHOLD of error. The plan's half is the load model's now (mechanical_friction and tire_scrub_torque read
-# the planned wheel motion). The error's half stays as feedback, at version 33's size
-ERROR_FRICTION_NM = 0.679
 # s. The planned steering angle is smoothed before mechanical_friction and tire_scrub_torque read its motion. The plan
 # reverses by fractions of a degree all the time, and as it comes each reversal would swing the friction's whole size:
 # the feedforward then moves at 29 Nm/s rms on five drives, open loop, against 8 with this (version 33: 8)
 PLAN_ANGLE_TAU = 0.2
 PLAN_RATE_TAU = 0.1    # s, on the smoothed angle's rate
 TIRE_SCRUB_MIN_SPEED = 2.  # m/s: below it the wheel rate is taken over this speed
-VERSION = 34  # torqueState.version, to tell this controller's drives from LatControlTorque's. 32: first drive. 33: its fixes
+# torqueState.version, to tell this controller's drives from LatControlTorque's. 32: first drive. 33: its fixes.
+# 34: the load model in named parts. 35: no friction term on the tracking error
+VERSION = 35
 
 
 @dataclass(frozen=True)
@@ -324,8 +325,6 @@ class LatControlEps(LatControl):
 
     # into the PID's units (m/s^2, right positive), so that its limits and anti-windup count all of it
     ff = -feedforward / FEEDBACK_NM_PER_ACCEL
-    error_friction = ERROR_FRICTION_NM / FEEDBACK_NM_PER_ACCEL
-    ff += float(np.interp(feedback_error, [-FRICTION_THRESHOLD, FRICTION_THRESHOLD], [-error_friction, error_friction]))
 
     # what the capped command can add here, as the lateral accel the PID may ask for, with the torsion bar as it reads:
     # against the command it can add less than the map says for a free wheel
